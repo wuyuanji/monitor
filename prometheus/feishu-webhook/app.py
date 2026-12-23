@@ -1,34 +1,45 @@
-"""Alertmanager -> 飞书卡片中转（增量补丁版）。
+"""Alertmanager -> 飞书卡片中转服务。
 
-与原版的区别，只在卡片，不改采集、规则和路由：
-- 卡片加按钮：快速沉默、修改规则、查询告警、查看大屏（大屏可选）。
-- 卡片正文改成飞书原生表格（tag: table，两列：项目 / 内容），
-  和原文的表格样式一致；白名单标签只放有的，缺失的不再占一行，不编造。
-- 黑盒接口告警（带 api_name 标签的）：表格里单独加三行——接口、请求 URL、
-  状态码；状态码从规则的 status_code annotation 读（规则里用 {{ $value }} 写
-  进去），ProbeFailed 没有 HTTP 响应，显示“无响应”。
-- 所有公开地址只从环境变量读：GRAFANA_URL / ALERTMANAGER_URL /
-  GRAFANA_DASHBOARD_URL。地址只留在服务器本地 .env，不需要告诉任何人。
-- 大屏地址留空时不生成“查看大屏”按钮，不编造大屏 UID。
-- 飞书地址只从 FEISHU_WEBHOOK_URL 读，留空时只记日志，返回 200。
+特性：
+- 卡片颜色随状态/级别变化（严重红 / 警告黄 / 信息蓝 / 恢复绿）。
+- 飞书原生两列表格展示，白名单标签仅展示实际存在的字段。
+- 同组多条告警合并到达时，自动汇总展示所有关联目标（容器/挂载点/接口/实例），不吞明细。
+- 黑盒接口告警（含 api_name 标签）单独展示接口、请求 URL 与 HTTP 状态码。
+- 底部操作按钮：快速沉默（精确带入全部 groupLabels 到新建静默页）、修改规则、查询告警、查看大屏。
 """
 import os
 import time
+import logging
 import datetime
 import urllib.parse
 import requests
 from flask import Flask, request, jsonify
 
 app = Flask(__name__)
+
+# 兼容 Gunicorn 日志输出到容器标准错误流
+gunicorn_logger = logging.getLogger("gunicorn.error")
+if gunicorn_logger.handlers:
+    app.logger.handlers = gunicorn_logger.handlers
+    app.logger.setLevel(gunicorn_logger.level)
+else:
+    logging.basicConfig(level=logging.INFO)
+
 FEISHU_URL = os.environ.get("FEISHU_WEBHOOK_URL", "").strip()
 GRAFANA_URL = os.environ.get("GRAFANA_URL", "").strip().rstrip("/")
 ALERTMANAGER_URL = os.environ.get("ALERTMANAGER_URL", "").strip().rstrip("/")
 DASHBOARD_URL = os.environ.get("GRAFANA_DASHBOARD_URL", "").strip()
 WHITELIST = [
-    x.strip() for x in os.environ.get(
-        "LABEL_WHITELIST", "hostname,ip,env,pod,namespace,mountpoint"
-    ).split(",") if x.strip()
+    x.strip()
+    for x in os.environ.get(
+        "LABEL_WHITELIST",
+        "hostname,ip,env,pod,namespace,mountpoint,device,container,component,app",
+    ).split(",")
+    if x.strip()
 ]
+
+CST = datetime.timezone(datetime.timedelta(hours=8))
+SESSION = requests.Session()
 
 
 def fmt_time(s):
@@ -36,14 +47,46 @@ def fmt_time(s):
         return "-"
     try:
         dt = datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
-        return (dt + datetime.timedelta(hours=8)).strftime("%Y-%m-%d %H:%M:%S")
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return dt.astimezone(CST).strftime("%Y-%m-%d %H:%M:%S")
     except Exception:
         return s
 
 
+def _cell(v):
+    s = "" if v is None else str(v).replace("\r", " ").replace("\n", " ").strip()
+    return s or "-"
+
+
 def _button(text, url):
-    return {"tag": "button", "text": {"tag": "plain_text", "content": text},
-            "type": "default", "url": url}
+    return {
+        "tag": "button",
+        "text": {"tag": "plain_text", "content": text},
+        "type": "default",
+        "url": url,
+    }
+
+
+def _summarize_merged_alerts(alerts):
+    """当同一分组包含多条告警时，提取每条告警最具区分度的标识，避免明细丢失。"""
+    items = []
+    candidate_keys = ("container", "name", "mountpoint", "device", "api_name", "app", "pod", "job", "instance")
+    for item in alerts[:10]:
+        lbl = item.get("labels") or {}
+        ann = item.get("annotations") or {}
+        parts = []
+        for k in candidate_keys:
+            if lbl.get(k):
+                parts.append(f"{k}={lbl[k]}")
+                if len(parts) >= 2:
+                    break
+        desc = ann.get("summary") or ann.get("description") or ""
+        tag = "/".join(parts) if parts else _cell(desc)[:40]
+        if tag and tag not in items:
+            items.append(tag)
+    suffix = f" 等共 {len(alerts)} 条" if len(alerts) > 10 else ""
+    return _cell("；".join(items) + suffix)
 
 
 @app.route("/webhook", methods=["POST"])
@@ -70,15 +113,7 @@ def webhook():
     else:
         template, title = "blue", f"告警：{alertname}（{len(alerts)} 条）"
 
-    def _cell(v):
-        # 表格单元格不支持换行，换行改为空格；空值显示为 -
-        s = "" if v is None else str(v).replace("\r", " ").replace("\n", " ").strip()
-        return s or "-"
-
     def _status_code():
-        # 状态码只存在于指标值里，Alertmanager 的 webhook 不带 $value，
-        # 所以规则里要把 {{ $value }} 写进 status_code 这个 annotation，
-        # 卡片才能显示；ProbeFailed 没有 HTTP 响应，显示“无响应”
         sc = annotations.get("status_code")
         if sc and str(sc).strip() not in ("", "0", "-"):
             return str(sc).strip()
@@ -95,9 +130,6 @@ def webhook():
         {"field": "分组", "value": group_text},
     ]
     if is_api:
-        # 黑盒接口告警：接口名、请求 URL、状态码单独成行，不用去详情里找；
-        # 注意 instance 只有在 job 的 relabel 把它写成目标 URL 时才是 URL，
-        # 我们给的 blackbox-api-prometheus-job.yml 就是这样写的
         rows += [
             {"field": "接口", "value": _cell(labels.get("api_name"))},
             {"field": "请求 URL", "value": _cell(labels.get("instance"))},
@@ -105,14 +137,18 @@ def webhook():
         ]
     else:
         rows.append({"field": "实例", "value": _cell(labels.get("instance"))})
+
     rows.append({"field": "任务", "value": _cell(labels.get("job"))})
-    # 白名单标签只放有的：缺失的不再占一行，你截图里那 6 行 - 就没了；
-    # api_name 已经单独成行了，不再重复
+
+    if len(alerts) > 1:
+        rows.append({"field": "合并项", "value": _summarize_merged_alerts(alerts)})
+
     for key in WHITELIST:
         if key == "api_name" and is_api:
             continue
         if labels.get(key):
             rows.append({"field": key, "value": _cell(labels.get(key))})
+
     rows += [
         {"field": "摘要", "value": _cell(annotations.get("summary"))},
         {"field": "详情", "value": _cell(annotations.get("description"))},
@@ -124,13 +160,6 @@ def webhook():
     elements = [
         {
             "tag": "table",
-            # 列宽：项目列固定 80px（两字标签够用，不再占一半宽度），
-            # 内容列自适应，占满剩余宽度。
-            # 注意：不设 row_height（用飞书默认的低行高，紧凑单行）。
-            # "auto" 会被机器人 webhook 拒绝（2026-11-09 实测 code=11246 /
-            # ErrCode: 200905 "table row height is invalid"，且是 HTTP 200 带非 0 code）；
-            # "high" 是固定高行，所有行都变高、卡片臃肿，却不是按内容自动适配，
-            # 长内容一样可能被截，不如默认紧凑。超长内容点一下单元格可看全文。
             "columns": [
                 {"name": "field", "display_name": "项目", "data_type": "text", "width": "80px"},
                 {"name": "value", "display_name": "内容", "data_type": "text", "width": "auto"},
@@ -142,8 +171,16 @@ def webhook():
 
     actions = []
     if ALERTMANAGER_URL:
-        filt = urllib.parse.quote(f'alertname="{alertname}"')
-        actions.append(_button("快速沉默", f"{ALERTMANAGER_URL}/#/silences?filter={filt}"))
+        silence_matchers = {k: v for k, v in group.items() if v}
+        if "alertname" not in silence_matchers:
+            silence_matchers["alertname"] = alertname
+        if "instance" not in silence_matchers and labels.get("instance"):
+            silence_matchers["instance"] = labels["instance"]
+        matcher_str = ", ".join(
+            f'{k}="{str(v).replace(chr(34), "")}"' for k, v in silence_matchers.items()
+        )
+        filt = urllib.parse.quote(f"{{{matcher_str}}}")
+        actions.append(_button("快速沉默", f"{ALERTMANAGER_URL}/#/silences/new?filter={filt}"))
     if GRAFANA_URL:
         actions.append(_button("修改规则", f"{GRAFANA_URL}/alerting/list"))
     if first.get("generatorURL"):
@@ -168,25 +205,32 @@ def webhook():
         app.logger.warning("FEISHU_WEBHOOK_URL 为空，跳过发送：%s", title)
         return jsonify({"status": "ok", "sent": False, "reason": "no feishu url"})
 
-    # 发飞书：DNS 解析失败、连接超时这类瞬时网络问题（比如容器里一秒解析
-    # 不到 open.feishu.cn），重试 3 次再放弃；3 次都失败才返回 500，
-    # 让 Alertmanager 之后再重试。飞书明确拒绝（4xx）则不重试。
     last_exc = None
     for attempt in range(3):
         try:
-            resp = requests.post(FEISHU_URL, json=body, timeout=10)
+            resp = SESSION.post(FEISHU_URL, json=body, timeout=10)
             resp.raise_for_status()
-            # 飞书即使返回 HTTP 200，正文里的 code 也可能不是 0（消息并未真正发出），
-            # 只看 HTTP 状态会把“200 但没送达”误判成成功，必须检查 code。
-            # 比如 09:31 那张 ContainerKilled 的 POST 返回了 200，
-            # 但群里找不到卡，很可能就是 code 非 0。
             try:
-                data = resp.json()
+                resp_data = resp.json()
             except Exception:
-                data = {}
-            if data.get("code", 0) != 0:
-                app.logger.error("飞书未接受消息 [%s]：code=%s msg=%s", alertname, data.get("code"), data.get("msg"))
-                return jsonify({"status": "error", "sent": False, "reason": "feishu code=%s" % data.get("code")}), 500
+                resp_data = {}
+            if resp_data.get("code", 0) != 0:
+                app.logger.error(
+                    "飞书未接受消息 [%s]：code=%s msg=%s",
+                    alertname,
+                    resp_data.get("code"),
+                    resp_data.get("msg"),
+                )
+                return (
+                    jsonify(
+                        {
+                            "status": "error",
+                            "sent": False,
+                            "reason": f"feishu code={resp_data.get('code')}",
+                        }
+                    ),
+                    500,
+                )
             return jsonify({"status": "ok", "sent": True})
         except (requests.ConnectionError, requests.Timeout) as exc:
             last_exc = exc
@@ -194,14 +238,13 @@ def webhook():
             if attempt < 2:
                 time.sleep(2)
         except requests.HTTPError as exc:
-            # 飞书返回的正文里有拒绝的具体原因（code/msg），必须记下来，
-            # 否则只看到 400 不知道是哪一项卡片内容不合规
             try:
                 detail = resp.text[:500]
             except Exception:
                 detail = ""
             app.logger.error("飞书拒绝了请求 [%s]：%s | 飞书返回：%s", alertname, exc, detail)
             return jsonify({"status": "error", "sent": False, "reason": str(exc)}), 500
+
     app.logger.error("发飞书 3 次都失败 [%s]：%s", alertname, last_exc)
     return jsonify({"status": "error", "sent": False, "reason": str(last_exc)}), 500
 
