@@ -1,0 +1,18 @@
+process_names:
+  - name: "lcsproxy_root_{{.Username}}"
+    cmdline:
+      - '/bin/lcsproxy'
+  - name: "containerd"
+    cmdline:
+      - '/usr/bin/containerd'
+      
+## 若监控主机上所有进程
+#process_names:
+#  - name: "{{.Comm}}"
+#    cmdline:
+#    - '.+'
+## 若监控主机上某个进程
+#process_names:
+#  - name: "{{.Matches}}"
+#    cmdline:
+#    - 'hadoop'      

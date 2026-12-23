@@ -1,0 +1,4 @@
+# 已废弃 [20260911]
+# 本文件(原 docker-compose.yaml)的内容(loki/grafana/alloy)已合并进
+# 上级目录的 docker-compose.yml, 由 deployprometheus.sh 统一部署。
+# 保留此废弃文件仅供回溯, 请勿再使用。

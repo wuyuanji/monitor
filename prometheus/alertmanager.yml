@@ -1,0 +1,51 @@
+# 最终版 alertmanager.yml — 只发飞书，不发邮件
+# 放到服务器：/opt/prometheus-data/conf/alertmanager.yml
+# 覆盖前先备份：cp /opt/prometheus-data/conf/alertmanager.yml /opt/prometheus-data/conf/alertmanager.yml.bak
+#
+# 相对你原版删掉的部分（不要只注释，直接删干净）：
+# - global 里的 smtp_smarthost / smtp_from / smtp_auth_username /
+#   smtp_auth_password / smtp_require_tls，全部删掉
+# - templates: - '/etc/alertmanager/email.tmpl'，删掉
+#   （那个模板文件以后也不用了，不用再挂载）
+# - receivers 里 name: 'email' 的 email_configs，删掉
+# - route 里指向 email 的 receiver / routes，删掉
+#
+# 保留 / 改动的部分：
+# - group_by 从只按 alertname 改成 alertname + instance + severity，
+#   否则不同主机的同名告警会被合并成一条，实例信息就丢了
+# - group_interval 从 2m 改成 5m，repeat_interval 从 30m 改成 4h，
+#   否则飞书会被重复消息刷屏；critical 单独 1h 重复一次
+# - receiver 只有 feishu-webhook 一个，send_resolved: true 保证恢复也发绿色卡片
+# - 加了 inhibit_rules：主机挂了（NodeDown）就不再刷同一 instance 的 warning
+#   2026-11-06 修正：之前这段写的是 HostDown / PrometheusDown，那是从零包的
+#   规则名，你真实的 alert-rules.yml 里没有这两个告警（主机挂了叫 NodeDown，
+#   目标掉线叫 PrometheusTargetMissing），抑制规则永远匹配不到，白写了。
+#   已改成 NodeDown；PrometheusDown 那条直接删掉，不另编一条。
+
+global:
+  resolve_timeout: 5m
+
+route:
+  group_by: ['alertname', 'instance', 'severity']
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  receiver: 'feishu-webhook'
+  routes:
+    - matchers:
+        - severity = "critical"
+      receiver: 'feishu-webhook'
+      repeat_interval: 1h
+
+receivers:
+  - name: 'feishu-webhook'
+    webhook_configs:
+      - url: 'http://feishu-webhook:8081/webhook'
+        send_resolved: true
+
+inhibit_rules:
+  - source_matchers:
+      - alertname = "NodeDown"
+    target_matchers:
+      - severity = "warning"
+    equal: ["instance"]

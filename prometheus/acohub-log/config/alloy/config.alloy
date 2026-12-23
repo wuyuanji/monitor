@@ -1,0 +1,31 @@
+discovery.docker "linux" {
+    host = "unix:///var/run/docker.sock"
+    refresh_interval = "1m"
+}
+
+discovery.relabel "logs_integrations_docker" {
+    targets = []
+
+    rule {
+        source_labels = ["__meta_docker_container_name"]
+        regex = "/(.*)"
+        target_label = "app"
+    }
+}
+
+loki.source.docker "default" {
+    host       = "unix:///var/run/docker.sock"
+    targets    = discovery.docker.linux.targets
+    labels     = {"group" = "acohub"}
+    relabel_rules = discovery.relabel.logs_integrations_docker.rules
+    forward_to = [loki.write.local.receiver]
+}
+
+loki.write "local" {
+    endpoint {
+        // loki 推送日志地址
+        url = "http://10.7.1.146:3100/loki/api/v1/push"
+        batch_size = "128KiB"
+        batch_wait = "3s"
+    }
+}

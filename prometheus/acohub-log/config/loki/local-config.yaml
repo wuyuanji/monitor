@@ -1,0 +1,76 @@
+auth_enabled: false
+
+server:
+  http_listen_port: 3100
+  grpc_listen_port: 9096
+  log_level: info
+  grpc_server_max_concurrent_streams: 1000
+
+common:
+  path_prefix: /loki
+  replication_factor: 1
+  ring:
+    kvstore:
+      store: inmemory
+
+query_range:
+  results_cache:
+    cache:
+      embedded_cache:
+        enabled: true
+        max_size_mb: 100
+
+limits_config:
+  metric_aggregation_enabled: true
+  reject_old_samples: false
+  ingestion_rate_mb: 8
+  ingestion_burst_size_mb: 16
+  discover_service_name: []
+  # 保留 6 个月
+  retention_period: 4380h
+
+storage_config:
+  tsdb_shipper:
+    active_index_directory: /loki/index
+    cache_location: /loki/index_cache
+    cache_ttl: 24h
+  aws:
+    # minio 相关配置
+    endpoint: http://10.7.1.146:9000
+    access_key_id: minioadmin
+    secret_access_key: minioadmin
+    bucketnames: loki
+    insecure: true
+    s3forcepathstyle: true
+
+schema_config:
+  configs:
+    - from: 2025-01-01
+      store: tsdb
+      object_store: s3
+      schema: v13
+      index:
+        prefix: index_
+        period: 24h
+
+compactor:
+  retention_enabled: true
+  working_directory: /var/loki/compactor
+  compaction_interval: 10m
+  retention_delete_delay: 2h
+  delete_request_store: s3
+
+frontend:
+  encoding: protobuf
+ruler:
+  storage:
+    type: local
+    local:
+      directory: /etc/loki/rules
+  rule_path: /tmp/loki-rules
+  alertmanager_url: http://alertmanager:9093
+  enable_alertmanager_v2: true
+  enable_api: true
+  ring:
+    kvstore:
+      store: inmemory

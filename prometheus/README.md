@@ -140,3 +140,18 @@ process_names:
 ```
 
 详见 `process-exporter.yml`。
+
+```
+docker save grafana/grafana:11.6.5 \
+wyj/feishu-webhook \
+grafana/alloy:v1.9.0 \
+minio/minio:latest \
+prom/alertmanager:v0.28.0 \
+redis:latest \
+grafana/loki:3.3.2 \
+ghcr.io/google/cadvisor:0.55.1 \
+prom/blackbox-exporter:v0.27.0 \
+prom/prometheus:v3.5.0 \
+prom/node-exporter:v1.9.1 \
+docker.io/prom/prometheus-mcp:v0.19.0-rc.0	|  gzip > prometheus.tar.gz
+```
