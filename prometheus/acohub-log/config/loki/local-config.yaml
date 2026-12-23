@@ -35,10 +35,10 @@ storage_config:
     cache_location: /loki/index_cache
     cache_ttl: 24h
   aws:
-    # minio 相关配置
-    endpoint: http://10.7.1.146:9000
-    access_key_id: minioadmin
-    secret_access_key: minioadmin
+    # MinIO 相关配置（通过 -config.expand-env=true 读取环境变量）
+    endpoint: http://minio:9000
+    access_key_id: ${MINIO_ROOT_USER:-minioadmin}
+    secret_access_key: ${MINIO_ROOT_PASSWORD:-minioadmin}
     bucketnames: loki
     insecure: true
     s3forcepathstyle: true

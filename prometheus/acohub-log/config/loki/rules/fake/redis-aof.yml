@@ -1,31 +1,18 @@
 # Loki ruler 规则：Redis AOF 文件损坏（日志告警）
-# 放哪里：服务器 /opt/acoinfo/swfactory/prometheus/acohub-log/config/loki/rules/fake/redis-aof.yml
-# 注意：fake 这个目录名不能少，Loki 单机默认租户就是 fake，规则放错目录会被静默忽略
-# 生效：Loki 配置里加 ruler 段（见聊天里的配置），再 docker compose restart loki
-# 原理：Loki 自带的 ruler 每隔一段时间用 LogQL 查一次日志，命中就发给 Alertmanager，
-#   走你现在那条飞书卡片链路，不用再加新组件
-# 触发条件：5 分钟内 Redis 日志里出现 AOF 损坏的报错，且持续 1 分钟
-# 报错原文（已核实，Redis 官方文档）：
-#   # Bad file format reading the append only file: make a backup of your AOF file, then use ./redis-check-aof --fix <filename>
-#   Redis 7 多段 AOF 是：Bad file format reading the append only file appendonly.aof.1.incr.aof: ...
-#   所以只匹配前半句 "Bad file format reading the append only file"，两种都覆盖
-# 标签说明：{container="redis"} 是 Alloy 采 Docker 日志时打的标签；
-#   先在 Grafana Explore 里确认：{container="redis"} 能不能查到 Redis 日志，
-#   如果你的 Alloy 打的是别的标签（比如 compose_service），把这里改成对应的
-# 卡片显示：告警名 RedisAofCorrupted；想让卡片上显示容器名和组件，
-#   把 container,component 加进服务器 .env 的 LABEL_WHITELIST
-# 恢复：报错行滑出 5 分钟窗口后 count 回 0，告警自动恢复，收到绿色卡片
-# 修 AOF 的办法：先备份 AOF 文件，再 redis-check-aof --fix <文件名>，不要直接删
+# 挂载路径：./acohub-log/config/loki/rules/fake/redis-aof.yml -> 容器内 /etc/loki/rules/fake/redis-aof.yml
+# 注意：fake 目录名不可省略（Loki 单机 auth_enabled: false 默认租户名为 fake）
+# 标签说明：Alloy 采集 Docker 容器日志时将容器名映射为 app 标签（见 config.alloy），
+#   此处使用 {app=~".*redis.*"} 兼容 redis / ecmp-redis-master 等所有 Redis 容器命名。
 groups:
   - name: redis-logs
     rules:
       - alert: RedisAofCorrupted
         expr: |
-          sum by (container) (count_over_time({container="redis"} |= "Bad file format reading the append only file" [5m])) > 0
+          sum by (app) (count_over_time({app=~".*redis.*"} |= "Bad file format reading the append only file" [5m])) > 0
         for: 1m
         labels:
           severity: critical
           component: redis
         annotations:
-          summary: "Redis AOF 文件损坏：{{ $labels.container }}"
-          description: "Redis 日志 5 分钟内出现 AOF 损坏报错（Bad file format reading the append only file），Redis 无法启动。先备份 AOF 文件，再用 redis-check-aof --fix 修复。"
+          summary: "Redis AOF 文件损坏：{{ $labels.app }}"
+          description: "容器 {{ $labels.app }} 日志 5 分钟内出现 AOF 损坏报错（Bad file format reading the append only file），Redis 可能无法启动。请先备份 AOF 文件，再使用 redis-check-aof --fix 修复。"

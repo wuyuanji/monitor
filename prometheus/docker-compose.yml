@@ -1,10 +1,10 @@
 # 使用方法（在服务器上）：
-#   cp .env.example .env   # 填好里面的地址和密码
-#   docker compose config  # 先校验
+#   cp .env.example .env   # 填写密码与飞书 Webhook（或直接运行 bash deployprometheus.sh）
+#   docker compose config  # 校验配置
 #   docker compose up -d --build feishu-webhook
 #   docker compose ps
 x-logging: &default-logging
-  driver: "local"
+  driver: "json-file"
   options:
     max-size: "100m"
     max-file: "3"
@@ -33,6 +33,7 @@ services:
       - "9091:9090"
     networks:
       - monitoring
+    logging: *default-logging
     healthcheck:
       test: ["CMD", "wget", "--spider", "-q", "http://localhost:9090/-/healthy"]
       interval: 30s
@@ -51,7 +52,6 @@ services:
       - '--web.external-url=${ALERTMANAGER_URL:-http://localhost:9093}'
     volumes:
       - /opt/prometheus-data/conf/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
-      - /opt/prometheus-data/conf/email.tmpl:/etc/alertmanager/email.tmpl:ro
       - /opt/prometheus-data/alertmanager:/alertmanager
     ports:
       - "9093:9093"
@@ -59,6 +59,7 @@ services:
       - TZ=Asia/Shanghai
     networks:
       - monitoring
+    logging: *default-logging
     healthcheck:
       test: ["CMD", "wget", "--spider", "-q", "http://localhost:9093/-/healthy"]
       interval: 30s
@@ -76,17 +77,18 @@ services:
       - /data/minio/data3:/data3
     environment:
       - TZ=Asia/Shanghai
-      - MINIO_ROOT_USER=minioadmin  # 设置 MinIO 的 Access Key
-      - MINIO_ROOT_PASSWORD=minioadmin  # 设置 MinIO 的 Secret Key
+      - MINIO_ROOT_USER=${MINIO_ROOT_USER:-minioadmin}
+      - MINIO_ROOT_PASSWORD=${MINIO_ROOT_PASSWORD:-minioadmin}
       - MINIO_PROMETHEUS_AUTH_TYPE=public
-      - MINIO_PROMETHEUS_URL=http://10.7.1.146:9090
+      - MINIO_PROMETHEUS_URL=http://prometheus:9090
       - MINIO_PROMETHEUS_JOB_ID=minio-job
     ports:
-      - "9000:9000"  # MinIO API 端口
-      - "9001:9001"  # MinIO 控制台端口
-    command: server --address "0.0.0.0:9000" --console-address ":9001" /data1 /data2 /data3  # 启动 MinIO 服务器
-    logging:
-      *default-logging
+      - "9000:9000"
+      - "9001:9001"
+    command: server --address "0.0.0.0:9000" --console-address ":9001" /data1 /data2 /data3
+    networks:
+      - monitoring
+    logging: *default-logging
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
       interval: 30s
@@ -97,37 +99,42 @@ services:
         limits:
           cpus: "0.5"
           memory: "3G"
+
   loki:
     image: grafana/loki:3.3.2
     container_name: loki
+    hostname: loki
     restart: always
     user: root
     ports:
       - "3100:3100"
+    environment:
+      - TZ=Asia/Shanghai
+      - MINIO_ROOT_USER=${MINIO_ROOT_USER:-minioadmin}
+      - MINIO_ROOT_PASSWORD=${MINIO_ROOT_PASSWORD:-minioadmin}
     volumes:
       - ./acohub-log/config/loki/local-config.yaml:/etc/loki/local-config.yaml:ro
       - ./acohub-log/config/loki/rules:/etc/loki/rules:ro
       - loki-volume:/loki
       - loki-compactor-volume:/var/loki/compactor
-    command: -config.file=/etc/loki/local-config.yaml
+    command: -config.file=/etc/loki/local-config.yaml -config.expand-env=true
     networks:
       - monitoring
-    logging:
-      driver: "json-file"
-      options:
-        max-size: "100m"
-        max-file: "3"
+    logging: *default-logging
+    depends_on:
+      - minio
 
   grafana:
     image: grafana/grafana:11.6.5
     container_name: grafana
+    hostname: grafana
     restart: always
     user: "472:472"
     ports:
       - "3300:3000"
     volumes:
       - grafana-volume:/var/lib/grafana
-      - /opt/acoinfo/swfactory/prometheus/acohub-log/config/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./acohub-log/config/grafana/provisioning:/etc/grafana/provisioning:ro
     environment:
       - GF_SECURITY_ADMIN_USER=${GF_ADMIN_USER:-admin}
       - GF_SECURITY_ADMIN_PASSWORD=${GF_ADMIN_PASSWORD:?请在 .env 里设置 GF_ADMIN_PASSWORD}
@@ -138,11 +145,7 @@ services:
       - TZ=Asia/Shanghai
     networks:
       - monitoring
-    logging:
-      driver: "json-file"
-      options:
-        max-size: "100m"
-        max-file: "3"
+    logging: *default-logging
     depends_on:
       - loki
       - prometheus
@@ -156,29 +159,29 @@ services:
   alloy:
     image: grafana/alloy:v1.9.0
     container_name: alloy
+    hostname: alloy
     restart: always
     user: root
     ports:
       - "12345:12345"
+    environment:
+      - TZ=Asia/Shanghai
     volumes:
       - alloy-volume:/var/lib/alloy/data
-      - /opt/acoinfo/swfactory/prometheus/acohub-log/config/alloy/config.alloy:/etc/alloy/config.alloy:ro
+      - ./acohub-log/config/alloy/config.alloy:/etc/alloy/config.alloy:ro
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - /var/lib/docker/containers:/var/lib/docker/containers:ro
     command: run --server.http.listen-addr=0.0.0.0:12345 --storage.path=/var/lib/alloy/data /etc/alloy/config.alloy
     networks:
       - monitoring
-    logging:
-      driver: "json-file"
-      options:
-        max-size: "100m"
-        max-file: "3"
+    logging: *default-logging
     depends_on:
       - loki
 
   node-exporter:
     image: prom/node-exporter:v1.9.1
     container_name: node-exporter
+    hostname: node-exporter
     restart: always
     command:
       - '--path.procfs=/host/proc'
@@ -193,6 +196,7 @@ services:
       - "9100:9100"
     networks:
       - monitoring
+    logging: *default-logging
 
   cadvisor:
     image: ghcr.io/google/cadvisor:0.55.1
@@ -203,6 +207,8 @@ services:
     command:
       - --docker_only=true
       - --housekeeping_interval=30s
+      - --store_container_labels=false
+      - --disable_metrics=percpu,sched,tcp,udp,hugetlb,referenced_memory,cpu_topology,resctrl
     environment:
       - TZ=Asia/Shanghai
     volumes:
@@ -216,36 +222,11 @@ services:
       - "8080:8080"
     networks:
       - monitoring
+    logging: *default-logging
 
-#  prometheus-alert:
-#    image: feiyu563/prometheus-alert:master
-#    container_name: prometheus-alert
-#    restart: unless-stopped
-#    ports:
-#      - "18080:8080"
-#    environment:
-#      - PA_LOGIN_USER=${PA_LOGIN_USER:-prometheusalert}
-#      - PA_LOGIN_PASSWORD=${PA_LOGIN_PASSWORD:?请在 .env 里设置 PA_LOGIN_PASSWORD}
-#      - PA_TITLE=PrometheusAlert
-#      # 只留一个飞书入口：feishu-webhook 已接管飞书，这里关掉，避免重复通知。
-#      # 想改用 prometheus-alert 发飞书时，把 PA_OPEN_FEISHU 改回 1，
-#      # 并把下面 feishu-webhook 的接收器从 Alertmanager 里去掉。
-#      - PA_OPEN_FEISHU=0
-#      - PA_OPEN_DINGDING=1
-#      - PA_OPEN_WEIXIN=1
-#    networks:
-#      - monitoring
-
-  # feishu-webhook 是什么：
-  # 一个轻量 Flask 中转服务，只做一件事：收 Alertmanager 的 webhook，
-  # 转成飞书 interactive 卡片再发给飞书机器人。
-  # 卡片带颜色（严重红/警告黄/恢复绿）、分组、白名单标签、北京时间，
-  # 和 4 个按钮：快速沉默、修改规则、查询告警、查看大屏（大屏地址留空时不显示）。
-  # 它和 prometheus-alert 的区别：prometheus-alert 是现成的多通道聚合器，
-  # 带 Web UI、支持飞书/钉钉/微信/邮件等多种渠道，功能多但模板固定；
-  # feishu-webhook 只有飞书一个渠道，但卡片完全按你那篇文章的效果自定义，
-  # 代码只有 100 多行，出问题好查。两者二选一，不要同时开飞书。
+  # Alertmanager -> 飞书 interactive 卡片中转服务（仅内部访问，宿主机仅绑定 127.0.0.1）
   feishu-webhook:
+    build: ./feishu-webhook
     image: wyj/feishu-webhook
     container_name: feishu-webhook
     hostname: feishu-webhook
@@ -256,12 +237,13 @@ services:
       - ALERTMANAGER_URL=${ALERTMANAGER_URL:-http://localhost:9093}
       - PROMETHEUS_URL=${PROMETHEUS_URL:-http://localhost:9091}
       - GRAFANA_DASHBOARD_URL=${GRAFANA_DASHBOARD_URL:-}
-      - LABEL_WHITELIST=${LABEL_WHITELIST:-hostname,ip,env,pod,namespace,mountpoint,device,container,component}
+      - LABEL_WHITELIST=${LABEL_WHITELIST:-hostname,ip,env,pod,namespace,mountpoint,device,container,component,app}
       - PORT=8081
     ports:
-      - "8081:8081"
+      - "127.0.0.1:8081:8081"
     networks:
       - monitoring
+    logging: *default-logging
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8081/-/healthy')"]
       interval: 30s
@@ -273,35 +255,47 @@ services:
   blackbox-exporter:
     image: prom/blackbox-exporter:v0.27.0
     container_name: blackbox-exporter
+    hostname: blackbox-exporter
     restart: unless-stopped
     command:
       - --config.file=/etc/blackbox_exporter/config.yml
     ports:
-      - "9115:9115"
+      - "127.0.0.1:9115:9115"
     volumes:
       - /opt/prometheus-data/conf/blackbox.yml:/etc/blackbox_exporter/config.yml:ro
       - /etc/localtime:/etc/localtime:ro
     networks:
       - monitoring
+    logging: *default-logging
+
   ssl-exporter:
     image: ribbybibby/ssl-exporter:2.4.3
     container_name: ssl-exporter
+    hostname: ssl-exporter
     ports:
-      - "9219:9219"
+      - "127.0.0.1:9219:9219"
     restart: unless-stopped
+    networks:
+      - monitoring
+    logging: *default-logging
+
   prometheus-mcp:
     image: docker.io/prom/prometheus-mcp:v0.19.0-rc.0
     container_name: prometheus-mcp
+    hostname: prometheus-mcp
     restart: unless-stopped
     ports:
       - "8280:8080"
     command:
-      - --prometheus.url=http://10.7.1.146:9091
+      - --prometheus.url=http://prometheus:9090
       - --mcp.transport=http
       - --web.listen-address=:8080
       - --mcp.tools=list_alerts
       - --mcp.tools=list_rules
       - --mcp.tools=list_targets
+    networks:
+      - monitoring
+    logging: *default-logging
     depends_on:
       prometheus:
         condition: service_healthy
@@ -315,8 +309,6 @@ volumes:
     name: alloy-volume
   grafana-volume:
     name: grafana-volume
-  redis-volume:
-    name: redis-volume
 
 networks:
   monitoring:

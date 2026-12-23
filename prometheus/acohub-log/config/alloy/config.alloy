@@ -23,8 +23,8 @@ loki.source.docker "default" {
 
 loki.write "local" {
     endpoint {
-        // loki 推送日志地址
-        url = "http://10.7.1.146:3100/loki/api/v1/push"
+        // Loki 推送日志地址（同一 Docker 网络内直接走服务名，若部署在远程节点请改为 http://<监控机IP>:3100/loki/api/v1/push）
+        url = "http://loki:3100/loki/api/v1/push"
         batch_size = "128KiB"
         batch_wait = "3s"
     }

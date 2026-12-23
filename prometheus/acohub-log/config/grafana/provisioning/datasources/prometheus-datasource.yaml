@@ -6,7 +6,7 @@ datasources:
     uid: VxKm9JLNk              # 与看板引用保持一致
     access: proxy
     orgId: 1
-    url: http://10.7.1.146:9091     # 部署时由 deployprometheus.sh 替换 10.7.1.146
+    url: http://prometheus:9090 # Docker monitoring 网络内部服务名直连
     basicAuth: false
     isDefault: false
     version: 1

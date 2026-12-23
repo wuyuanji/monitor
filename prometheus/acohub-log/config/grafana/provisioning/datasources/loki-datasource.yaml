@@ -6,7 +6,7 @@ datasources:
     uid: P8E80F9AEF21F6940     # 与看板引用保持一致
     access: proxy
     orgId: 1
-    url: http://10.7.1.146:3100    # 部署时由 deployprometheus.sh 替换 10.7.1.146
+    url: http://loki:3100       # Docker monitoring 网络内部服务名直连
     basicAuth: false
     isDefault: true
     version: 1

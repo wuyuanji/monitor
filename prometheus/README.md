@@ -1,157 +1,171 @@
-# 监控栈部署说明 (Prometheus + Grafana + Loki + Alloy)
+# 监控栈部署说明 (Prometheus + Grafana + Loki + Alloy + 飞书卡片告警)
 
-> 单机 Docker Compose 部署包 | 更新: 2026-09-11
+> 单机 Docker Compose 通用监控与日志部署模板
 
 ---
 
 ## 一、目录结构
 
-```
+```text
 prometheus/
-├── deployprometheus.sh          # 一键部署脚本（替换AUTHIP + 建目录 + load镜像 + up）
-├── docker-compose.yml           # 编排文件（13个服务：监控栈 + 日志栈）
-├── prometheus.yml               # Prometheus 抓取配置（含 node 挂载点过滤）
-├── alert-rules.yml              # 告警规则（54条）
-├── alertmanager.yml             # 告警通知配置
-├── email.tmpl                   # 邮件模板
-├── process-exporter.yml         # 进程监控配置
-├── prometheus.tar.gz            # 镜像包（13个镜像，离线部署用）
-├── acohub-log/                  # 日志与可视化栈
-│   ├── docker-compose.yaml.deprecated-20260911   # 已废弃（内容已并入上级 compose）
+├── .env.example                 # 环境变量模板（密码、飞书 Webhook、公开访问 URL）
+├── .gitattributes               # 强制 Linux 脚本与配置文件使用 LF 换行符
+├── deployprometheus.sh          # 一键部署脚本（自动识别在线/离线部署 + 替换 AUTHIP + 建桶 + 启动）
+├── docker-compose.yml           # 编排文件（12 个服务：监控栈 + 日志栈 + 飞书告警 + MCP）
+├── prometheus.yml               # Prometheus 抓取配置（含主机磁盘挂载点过滤与黑盒模板）
+├── alert-rules.yml              # Prometheus 告警规则（含主机、容器、MySQL、Redis、ES、MinIO、Nginx、Blackbox）
+├── alertmanager.yml             # Alertmanager 路由与多级告警抑制规则
+├── blackbox.yml                 # Blackbox Exporter HTTP/TCP/ICMP 探活模块配置
+├── process-exporter.yml         # 进程监控配置模板
+├── feishu-webhook/              # Alertmanager -> 飞书交互式卡片中转服务（自定义构建镜像）
+│   ├── Dockerfile
+│   ├── app.py
+│   └── requirements.txt
+├── acohub-log/                  # 日志与可视化配置
 │   └── config/
 │       ├── grafana/provisioning/
-│       │   ├── datasources/     # 数据源（Prometheus + Loki）
-│       │   └── dashboards/      # 看板（provider + 3个看板JSON）
-│       ├── loki/local-config.yaml
-│       └── alloy/config.alloy   # 日志采集（docker 容器日志 → Loki）
-└── grafana/                     # 原始看板JSON（归档）
+│       │   ├── datasources/     # 自动配置数据源（Prometheus + Loki，走 Docker 服务名直连）
+│       │   └── dashboards/      # 自动加载看板 JSON（默认主页：Docker monitoring）
+│       ├── loki/
+│       │   ├── local-config.yaml
+│       │   └── rules/fake/redis-aof.yml
+│       └── alloy/config.alloy   # Docker 容器日志采集 -> Loki
+└── iptraffic/                   # 主机对端 IP 双向流量统计脚本与看板
 ```
 
 ---
 
-## 二、部署步骤
+## 二、部署方式（支持 GitHub 在线部署 & 内网离线包部署）
+
+> **重要说明**：
+> - 由于 GitHub 单文件大小限制，仓库中**不包含**离线镜像包（`amd_prometheus.tar.gz` / `arm_prometheus.tar.gz`）。
+> - 编排中的 11 个公共组件镜像（Prometheus、Grafana、Loki 等）可直接从官方镜像仓库 `docker pull` 拉取；但 **`wyj/feishu-webhook` 是本地自定义镜像，公共仓库中不存在**，从 GitHub 拉取代码部署时必须在 `feishu-webhook` 目录下执行 `docker build` 本地构建。
+
+### 方式 A：从 GitHub 拉取代码在线部署（无离线镜像包）
+
+#### 1. 使用一键脚本（推荐，自动构建 `feishu-webhook`）
 
 ```bash
-# 1. 把本目录拷贝到目标机
-scp -r prometheus/ root@<目标机>:/opt/acoinfo/swfactory/
+git clone <仓库地址>
+cd monitor/prometheus
 
-# 2. 执行部署（在目标机）
-cd /opt/acoinfo/swfactory/prometheus
+# 准备环境变量（设置 Grafana 密码、MinIO 密码、飞书机器人 Webhook 地址）
+cp .env.example .env
+vim .env
+
+# 一键部署：脚本检测到没有 *.tar.gz 离线包时，会自动执行
+#   docker build -t wyj/feishu-webhook ./feishu-webhook
+# 并在线拉取其余公共镜像、替换 AUTHIP、创建目录权限及初始化 MinIO loki 存储桶
 bash deployprometheus.sh
-#  脚本会：检测本机IP → 你确认 → 把 *.yml/*.sh/acohub-log 里的 AUTHIP 替换为实际IP
-#         → 创建数据目录 → docker load 镜像 → docker compose up -d
-
-# 3. 验证
-docker ps --format '{{.Names}}|{{.Status}}' | grep -E 'prometheus|grafana|loki|alloy|cadvisor|exporter'
 ```
 
-**前提**：目标机已安装 `docker` + `docker compose`。
+#### 2. 手动分步部署（不跑脚本时参考）
 
----
+如果不想使用脚本、希望手动逐步执行，请务必先构建 `feishu-webhook` 镜像：
 
-## 三、部署后自动完成的事
-
-| 项 | 说明 |
-|----|------|
-| 13 个服务启动 | Prometheus / Alertmanager / cAdvisor / node-exporter / mysql·redis·es·mongodb·nginx·process exporter / Grafana / Loki / Alloy |
-| Grafana 数据源 | 自动创建 **Prometheus** + **Loki**（provisioning） |
-| Grafana 看板 | 自动加载 3 个到 **AcoHub** 文件夹（provisioning）→ **无需手动导入** |
-| Grafana 主页 | 自动设为 **Docker monitoring** |
-
----
-
-## 四、⚠️ 主页仪表板配置说明
-
-**主页 = Docker monitoring**，通过 `docker-compose.yml` 的 grafana 环境变量设置：
-
-```yaml
-  grafana:
-    environment:
-      - GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH=/etc/grafana/provisioning/dashboards/docker-monitoring.json
-```
-
-| 说明 | 内容 |
-|------|------|
-| 配置段 | Grafana `[dashboards] default_home_dashboard_path`（环境变量前缀 `GF_DASHBOARDS_`）|
-| 路径 | **容器内路径** `/etc/grafana/provisioning/dashboards/docker-monitoring.json`（宿主对应 `acohub-log/config/grafana/provisioning/dashboards/`）|
-| 优先级 | 用户个人偏好 > 组织偏好(homeDashboardUID) > 本默认值 |
-| 换别的看板 | 把路径末尾文件名改成目标看板 JSON 即可（如 `home.json`）|
-
-**给已运行环境改主页**（环境变量只在容器启动时读，已跑的环境用 API）：
 ```bash
-curl -X PUT -u admin:acoinfo http://<IP>:3300/api/org/preferences \
-  -H 'Content-Type: application/json' \
-  -d '{"homeDashboardUID":"q5_EX4iIz932"}'     # Docker monitoring 的 uid
+cd monitor/prometheus
+cp .env.example .env
+# 1) 将配置中的 AUTHIP 替换为服务器本机内网 IP，并填好 .env 中的密码和飞书地址
+HOSTIP=<你的服务器IP>
+sed -i "s/AUTHIP/${HOSTIP}/g" docker-compose.yml prometheus.yml alert-rules.yml .env
+
+# 2) 创建持久化目录并拷贝配置
+mkdir -p /opt/prometheus-data/{data,conf,alertmanager} /data/minio/{data1,data2,data3}
+chown -R 65534:65534 /opt/prometheus-data/data /opt/prometheus-data/alertmanager
+cp prometheus.yml alert-rules.yml alertmanager.yml blackbox.yml /opt/prometheus-data/conf/
+
+# 3) 先本地构建自定义飞书告警镜像（或启动时加 --build）
+docker build -t wyj/feishu-webhook ./feishu-webhook
+
+# 4) 拉取其余公共镜像并启动全部服务
+docker compose up -d
 ```
 
 ---
 
-## 五、配置速查（想改什么，改哪个文件）
+### 方式 B：内网离线部署（本地带有镜像包）
 
-| 需求 | 文件 | 说明 |
-|------|------|------|
-| **主页仪表板** | `docker-compose.yml` → grafana.environment | `GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH` |
-| **Grafana 登录密码** | `docker-compose.yml` → grafana.environment | `GF_SECURITY_ADMIN_PASSWORD`（默认 acoinfo）|
-| **告警规则** | `alert-rules.yml` | 54 条；改完 `curl -X POST localhost:9091/-/reload` |
-| **抓取目标/job** | `prometheus.yml` | 加 target / metric_relabel_configs |
-| **Grafana 看板** | `acohub-log/config/grafana/provisioning/dashboards/*.json` | 放 JSON 即自动加载（30s 重扫）|
-| **Grafana 数据源** | `acohub-log/config/grafana/provisioning/datasources/*.yaml` | 注意 `uid` 要与看板引用一致 |
-| **日志采集规则** | `acohub-log/config/alloy/config.alloy` | 采集哪些容器日志 |
-| **Loki 存储配置** | `acohub-log/config/loki/local-config.yaml` | 存储/保留策略 |
-| **邮件告警** | `alertmanager.yml` + `email.tmpl` | SMTP 配置 |
+如果目标机器无法访问外网，只需根据服务器 CPU 架构将离线镜像包放到 `prometheus/` 根目录下：
+- `x86_64` / `amd64` 架构放置：`amd_prometheus.tar.gz`
+- `aarch64` / `arm64` 架构放置：`arm_prometheus.tar.gz`
 
----
+然后执行：
 
-## 六、访问方式（默认端口）
+```bash
+cd prometheus
+cp .env.example .env
+vim .env   # 填入密码与飞书 Webhook 地址
 
-| 服务 | 地址 | 凭据 |
-|------|------|------|
-| Grafana | http://&lt;IP&gt;:3300 | `admin` / `acoinfo` |
-| Prometheus | http://&lt;IP&gt;:9091 | 无 |
-| Alertmanager | http://&lt;IP&gt;:9093 | 无 |
-| Loki | http://&lt;IP&gt;:3100 | 无 |
-| cAdvisor | http://&lt;IP&gt;:8080 | 无 |
-
----
-
-## 七、注意事项
-
-| # | 项 | 说明 |
-|---|----|------|
-| 1 | **AUTHIP 占位符** | 所有配置里用 `AUTHIP` 占位，deploy 脚本部署时替换为本机 IP。**不要手动写死 IP** |
-| 2 | **数据源 uid** | 看板引用的 `VxKm9JLNk`(Prometheus)、`P8E80F9AEF21F6940`(Loki) 必须与 datasources 里的 `uid` 一致，否则看板报"数据源不存在" |
-| 3 | **看板 provisioning** | `disableDeletion: true`（删文件不删看板）、`allowUiUpdates: true`（UI 可改）|
-| 4 | **Grafana 数据卷** | 命名卷 `grafana-volume`（新环境为空，看板来自 provisioning，**无需导入**）|
-| 5 | **Prometheus 数据** | 持久化在 `/opt/prometheus-data/data`（保留 30 天）|
-| 6 | **离线部署** | `prometheus.tar.gz` 已含 13 个镜像，`docker load` 即可，**无需联网** |
-| 7 | **告警通知** | 需先在 `alertmanager.yml` 配好邮件/Webhook，否则告警只显示不发送 |
-
----
-
-## 附录：process-exporter 配置示例
-
-`process-exporter.yml` 用于监控指定进程，示例：
-
-```yaml
-process_names:
-  - name: armory-server
-    exe:
-      - /usr/app/armory-server
+# 脚本会自动根据 uname -m 识别架构并执行 docker load -i 导入对应镜像包，无需联网拉取
+bash deployprometheus.sh
 ```
 
-详见 `process-exporter.yml`。
+---
 
-```
-docker save grafana/grafana:11.6.5 \
-wyj/feishu-webhook \
-grafana/alloy:v1.9.0 \
-minio/minio:latest \
-prom/alertmanager:v0.28.0 \
-redis:latest \
-grafana/loki:3.3.2 \
-ghcr.io/google/cadvisor:0.55.1 \
-prom/blackbox-exporter:v0.27.0 \
-prom/prometheus:v3.5.0 \
-prom/node-exporter:v1.9.1 \
-docker.io/prom/prometheus-mcp:v0.19.0-rc.0	|  gzip > prometheus.tar.gz
+## 三、接入新的被监控节点（以 `10.12.7.250` 为例）
+
+1. **在被监控节点 (`10.12.7.250`) 部署采集器**：
+   - 启动 `node-exporter`（端口 `9100`）与 `cadvisor`（端口 `8080`）。
+   - 如需采集该节点容器日志，在该节点启动 `alloy`，将其 `config.alloy` 中的推送地址指向 `http://<监控机IP>:3100/loki/api/v1/push`。
+2. **在监控机 `prometheus.yml` 中添加抓取目标**：
+   - 在 `job_name: Node` 的 `targets` 下追加 `- 10.12.7.250:9100`
+   - 在 `job_name: Containers` 的 `targets` 下追加 `- 10.12.7.250:8080`
+3. **（可选）为关键业务容器开启停止告警**：
+   - `node-exporter` 和 `cadvisor` 已对所有接入主机自动守护；如需守护该节点上的业务容器，在 `alert-rules.yml` 的 `containers-down` 组追加一条记录即可：
+     ```yaml
+     - record: expected_container_info
+       expr: vector(1)
+       labels: { instance: "10.12.7.250", container: "你的业务容器名" }
+     ```
+4. **同步配置并热重载 Prometheus**：
+   ```bash
+   cp prometheus.yml alert-rules.yml /opt/prometheus-data/conf/
+   curl -X POST http://localhost:9091/-/reload
+   ```
+
+---
+
+## 四、服务端口说明
+
+| 服务 | 宿主机绑定范围 | 端口 | 说明 |
+|------|----------------|------|------|
+| Grafana | `0.0.0.0` | `3300` | 可视化面板（账号密码见 `.env`） |
+| Prometheus | `0.0.0.0` | `9091` | 时序数据库与规则引擎 |
+| Alertmanager | `0.0.0.0` | `9093` | 告警分组、抑制与静默管理 |
+| Loki | `0.0.0.0` | `3100` | 日志存储与远程节点 Alloy 日志接收 |
+| MinIO | `0.0.0.0` | `9000` / `9001` | S3 API / Web 控制台（账号密码见 `.env`） |
+| Prometheus MCP | `0.0.0.0` | `8280` | MCP HTTP 接口 (`/mcp`) |
+| Node Exporter | `0.0.0.0` | `9100` | 本机指标采集 |
+| cAdvisor | `0.0.0.0` | `8080` | 本机容器指标采集 |
+| Alloy | `0.0.0.0` | `12345` | Alloy 调试面板 |
+| Feishu Webhook | `127.0.0.1` | `8081` | 仅限本机与 Docker 内网调用 |
+| Blackbox Exporter | `127.0.0.1` | `9115` | 仅限本机与 Docker 内网调用 |
+| SSL Exporter | `127.0.0.1` | `9219` | 仅限本机与 Docker 内网调用 |
+
+---
+
+## 附录：制作离线镜像包（更新代码或镜像后打包用）
+
+在联网机器上构建完最新的 `wyj/feishu-webhook` 并拉齐全部 12 个镜像后，可按架构导出离线包：
+
+```bash
+# 1. 先确保本地构建了最新版飞书卡片服务
+docker build -t wyj/feishu-webhook ./feishu-webhook
+
+# 2. 导出编排所需的全部 12 个镜像（AMD64 机器保存为 amd_prometheus.tar.gz，ARM64 保存为 arm_prometheus.tar.gz）
+docker save \
+  prom/prometheus:v3.5.0 \
+  prom/alertmanager:v0.28.0 \
+  minio/minio:latest \
+  grafana/loki:3.3.2 \
+  grafana/grafana:11.6.5 \
+  grafana/alloy:v1.9.0 \
+  prom/node-exporter:v1.9.1 \
+  ghcr.io/google/cadvisor:0.55.1 \
+  wyj/feishu-webhook \
+  prom/blackbox-exporter:v0.27.0 \
+  ribbybibby/ssl-exporter:2.4.3 \
+  docker.io/prom/prometheus-mcp:v0.19.0-rc.0 \
+  | gzip > amd_prometheus.tar.gz
 ```

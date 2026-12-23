@@ -1,1360 +1,712 @@
 # ============================================================
-# alert-rules.yml — 带注释版（已按要求修了下面 3 处问题，见各处“已修正”注释）
-# 来源：你服务器上 /opt/prometheus-data/conf/alert-rules.yml 的原文件
-# 用法：直接覆盖回原路径，执行 docker compose restart prometheus 即可生效
-#   改完先去 Prometheus -> Status -> Rules 看有没有报错
-#   再用 promtool check rules /opt/prometheus-data/conf/alert-rules.yml 检查语法
-#
-# 通用说明（整份文件都适用）：
-#   - expr：触发条件，PromQL 表达式，成立才进入 pending
-#   - for：防抖时间，条件持续满足这么久才真正 firing；
-#     for: 0m 表示一满足就立即触发，没有防抖，容易刷屏
-#   - labels：打给 Alertmanager 的标签，用来分组、路由、抑制、决定飞书卡片颜色
-#   - labels 已统一：全文件都用 severity: critical / warning / info，
-#     不再用 level，飞书卡片按 severity 变色时全部能读到
-#   - annotations：summary / description / title 是发到飞书卡片上的标题和正文，
-#     {{ $labels.instance }}、{{ $value }} 是模板变量，告警触发时才会被替换成真值
-#   - 怎么调阈值：只改 expr 里的数字，例如把 >= 85 改成 >= 90；
-#     想少误报就把 for 改大一点，想更快发现就把 for 改小一点
+# alert-rules.yml — Prometheus 告警与预计算规则
+# 部署路径：/opt/prometheus-data/conf/alert-rules.yml
+# 修改后检查语法：promtool check rules alert-rules.yml
+# 热重载生效：curl -X POST http://localhost:9091/-/reload
 # ============================================================
 groups:
-# ============================================================
-# 节点监控 nodes — 监控对象：主机本身
-# 数据来源：job="Node"，即 node-exporter
-# 原注释说 job 名已从 kubenetes-node-exporter 修正成 Node，
-#   所以 prometheus.yml 里 node-exporter 的 job_name 必须也是 Node，
-#   对不上名字这组 7 条全都不会触发
-# 本组共 7 条，级别全是 severity: critical（见上面通用说明）
-# ============================================================
-- name: ssl-certificate
-  rules:
-  - alert: SSLCertificateExpiringSoon
-    expr: (ssl_cert_not_after - time()) / 86400 < 30
-    for: 1m
-    labels:
-      severity: warning
-    annotations:
-      summary: '域名 {{ $labels.instance }} 的证书 {{ $value | printf "%.0f" }} 天后过期'
-      description: '域名 {{ $labels.instance }} 的证书即将过期，请及时续签'
-- name: nodes
-  rules:
-  # 告警名：NodeCPUUsage
-  # 监控什么：主机整体 CPU 使用率
-  # 指标含义：node_cpu_seconds_total{mode="idle"} 是 CPU 空闲累计时间，
-  #   irate([5m]) 算 5 分钟内的空闲占比，1 减去它就是使用率，*100 转成百分比
-  # 触发条件：使用率 >= 85%，且持续 10 分钟
-  # 级别：severity: critical
-  # 触发后先查：top / docker stats，看是哪个进程 / 容器在占 CPU
-  # 怎么调：机器本身就忙就把 85 改成 90；想更灵敏就把 for 从 10m 改成 5m
-  - alert: NodeCPUUsage
-    expr: (1 - avg(irate(node_cpu_seconds_total{job="Node",mode="idle"}[5m])) by (instance,job)) * 100 >= 85
-    for: 10m
-    labels:
-      obj: nodes
-      severity: critical
-    annotations:
-      summary: "{{$labels.instance}}: High CPU usage detected"
-      description: "{{$labels.instance}}: CPU使用率超过85% (当前值: {{ $value }})"
+  # ============================================================
+  # 1. SSL 证书到期监控
+  # ============================================================
+  - name: ssl-certificate
+    rules:
+      - alert: SSLCertificateExpiringSoon
+        expr: (ssl_cert_not_after - time()) / 86400 < 30
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: '域名 {{ $labels.instance }} 的证书 {{ $value | printf "%.0f" }} 天后过期'
+          description: '域名 {{ $labels.instance }} 的 SSL 证书剩余有效期不足 30 天（剩余 {{ $value | printf "%.0f" }} 天），请及时续签'
 
-  # 告警名：NodeDown
-  # 监控什么：主机 / node-exporter 是不是还活着
-  # 指标含义：up{job="Node"} 是 Prometheus 每次抓取的结果，1 表示通，!= 1 就是不通
-  # 触发条件：连续 1 分钟不在线
-  # 级别：severity: critical，主机挂了上面所有服务都受影响
-  # 触发后先查：docker compose ps 看 node-exporter 在不在，再 ping 主机、看有没有断电断网
-  - alert: NodeDown
-    expr: up{job="Node"} != 1
-    for: 1m
-    labels:
-      obj: nodes
-      severity: critical
-    annotations:
-      summary: "Instance {{ $labels.instance }} down"
-      description: "{{ $labels.instance }}已经超过1分钟不在线."
+  # ============================================================
+  # 2. 节点主机监控 (job="Node")
+  # ============================================================
+  - name: nodes
+    rules:
+      - alert: NodeDown
+        expr: up{job="Node"} != 1
+        for: 1m
+        labels:
+          obj: nodes
+          severity: critical
+        annotations:
+          summary: "主机节点 {{ $labels.instance }} 离线"
+          description: "节点 {{ $labels.instance }} 的 node-exporter 已连续 1 分钟不可达，请检查主机网络与容器状态"
 
-  # 告警名：NodeDiskUsage
-  # 监控什么：每个挂载点的磁盘剩余空间
-  # 指标含义：avail / size * 100 就是剩余百分比；fstype 排除了 tmpfs / overlay /
-  #   squashfs / ramfs，只看真实磁盘
-  # 触发条件：剩余 < 10%，且持续 2 分钟
-  # 级别：severity: critical
-  # 注意：这条只算了百分比，没按挂载点分组时 $labels.instance 只能看到主机，
-  #   想知道是哪个盘满了，要去看 description 里的值或 df -h
-  # 触发后先查：df -h 看哪个盘，再用 du -sh 查日志、镜像、旧数据卷
-  # 怎么调：想早点预警就把 10 改成 15，并把 for 从 2m 改成 10m 防抖
-  - alert: NodeDiskUsage
-    expr: node_filesystem_avail_bytes{fstype!~"tmpfs|overlay|squashfs|ramfs"} / node_filesystem_size_bytes{fstype!~"tmpfs|overlay|squashfs|ramfs"} * 100 < 10
-    for: 2m
-    labels:
-      obj: nodes
-      team: Devops
-      severity: critical
-    annotations:
-      summary: "The available disk usage of {{ $labels.instance }} is less than 10%"
-      description: "磁盘可使用率不足10%,当前{{ $labels.instance }}可使用率为{{ $value }}"
+      - alert: NodeCPUUsage
+        expr: (1 - avg(irate(node_cpu_seconds_total{job="Node",mode="idle"}[5m])) by (instance, job)) * 100 >= 85
+        for: 10m
+        labels:
+          obj: nodes
+          severity: critical
+        annotations:
+          summary: "主机 {{ $labels.instance }} CPU 使用率过高"
+          description: "主机 {{ $labels.instance }} CPU 使用率持续 10 分钟超过 85%（当前值: {{ $value | printf \"%.1f\" }}%）"
 
-  - alert: NodeDiskUsageWarning
-    expr: (1 - node_filesystem_avail_bytes{mountpoint="/"} / node_filesystem_size_bytes{mountpoint="/"}) * 100 > 85
-    for: 5m
-    labels:
-      obj: nodes
-      team: Devops
-      severity: warning
-    annotations:
-      summary: "/ 目录使用率超过 85%（{{ $labels.instance }}）"
-      description: "/ 目录使用率 {{ $value | printf \"%.1f\" }}%，请清理日志、镜像或旧数据卷"
+      - alert: NodeDiskUsage
+        expr: node_filesystem_avail_bytes{fstype!~"tmpfs|overlay|squashfs|ramfs"} / node_filesystem_size_bytes{fstype!~"tmpfs|overlay|squashfs|ramfs"} * 100 < 10
+        for: 2m
+        labels:
+          obj: nodes
+          team: Devops
+          severity: critical
+        annotations:
+          summary: "主机 {{ $labels.instance }} 挂载点 {{ $labels.mountpoint }} 可用空间不足 10%"
+          description: "主机 {{ $labels.instance }} 分区 {{ $labels.mountpoint }}（{{ $labels.device }}）剩余可用空间仅 {{ $value | printf \"%.1f\" }}%"
 
-  # 告警名：NodeMemoryUsage
-  # 监控什么：主机内存使用率
-  # 指标含义：(总量 - 可用) / 总量 * 100，MemAvailable 是系统认为还能用的内存，
-  #   包括可回收缓存，比直接看 MemFree 更准
-  # 触发条件：使用率 > 90%，且持续 5 分钟
-  # 级别：severity: critical，有 OOM（内存耗尽杀进程）风险
-  # 触发后先查：docker stats 按内存排序，看哪个容器在涨，有没有内存泄漏；再看 dmesg 有没有 Out of memory
-  - alert: NodeMemoryUsage
-    expr: (node_memory_MemTotal_bytes - node_memory_MemAvailable_bytes) / node_memory_MemTotal_bytes * 100 > 90
-    for: 5m
-    labels:
-      obj: nodes
-      team: Devops
-      severity: critical
-    annotations:
-      summary: "The Memory usage of the {{ $labels.instance }} exceeds 90%, The current value is {{ $value }}"
-      description: "{{ $labels.instance }}节点内存使用率超过90%,当前内存使用率为{{ $value }}"
+      - alert: NodeDiskUsageWarning
+        expr: (1 - node_filesystem_avail_bytes{mountpoint="/"} / node_filesystem_size_bytes{mountpoint="/"}) * 100 > 85
+        for: 5m
+        labels:
+          obj: nodes
+          team: Devops
+          severity: warning
+        annotations:
+          summary: "主机 {{ $labels.instance }} 根分区 / 使用率超过 85%"
+          description: "主机 {{ $labels.instance }} 根分区 / 使用率达 {{ $value | printf \"%.1f\" }}%，请及时清理日志、旧镜像或无用数据卷"
 
-  # 告警名：NodeIOPerformance
-  # 监控什么：磁盘 IO 忙不忙
-  # 指标含义：node_disk_io_time_seconds_total 是磁盘花在 IO 上的累计时间，
-  #   irate([5m]) 算 5 分钟内平均每秒花多少时间在 IO 上，*100 转成百分比
-  #   100% 表示磁盘这 5 分钟一直在忙
-  # 触发条件：IO 忙碌度 > 60%，且持续 2 分钟
-  # 级别：severity: critical
-  # 注意：这条没按磁盘设备 device 分组，是整机平均值，想知道是哪块盘慢要去看 node_disk_io_time_seconds_total 的 device 标签
-  # 触发后先查：iostat -x 看哪块盘 %util 高，再看是哪个容器在大量读写
-  - alert: NodeIOPerformance
-    expr: (avg(irate(node_disk_io_time_seconds_total[5m])) by(instance,job) * 100) > 85
-    for: 2m
-    labels:
-      obj: nodes
-      team: Devops
-      severity: critical
-    annotations:
-      summary: "流入磁盘IO大于85%, 当前值为{{ $value }}"
-      description: "流入磁盘IO使用率过高"
+      - alert: NodeFilesystemReadonly
+        expr: node_filesystem_readonly{fstype!~"tmpfs|overlay|squashfs|ramfs"} == 1
+        for: 1m
+        labels:
+          obj: nodes
+          team: Devops
+          severity: critical
+        annotations:
+          summary: "主机 {{ $labels.instance }} 文件系统 {{ $labels.mountpoint }} 变为只读"
+          description: "主机 {{ $labels.instance }} 挂载点 {{ $labels.mountpoint }}（{{ $labels.device }}）处于只读状态（Read-Only），请立即排查底层磁盘错误与 dmesg 日志"
 
-  # 告警名：NodeNetworkBandwidth
-  # 监控什么：主机入向网络带宽
-  # 指标含义：node_network_receive_bytes_total 是网卡累计收到的字节数，
-  #   rate([5m]) 算 5 分钟平均每秒收多少字节；device 排除了 tap / veth / br /
-  #   docker / virbr / lo，只看真实物理网卡
-  # 触发条件：入向带宽持续 5 分钟高于阈值，summary 里写的是 100M
-  # 级别：severity: critical
-  # 已修正：原表达式是 (sum(rate) / 100) > 102400，算下来约等于 80 Mbps，
-  #   不是 summary 里写的 100M；现改为 rate(字节/秒) * 8 / 1000000 > 100，
-  #   也就是入向 > 100 Mbps 才触发，$value 现在就是 Mbps，和 summary 对得上
-  # 触发后先查：iftop / nethogs 看是哪个进程、哪个连接在占带宽
-  - alert: NodeNetworkBandwidth
-    expr: (sum(rate(node_network_receive_bytes_total{device!~'tap.*|veth.*|br.*|docker.*|virbr.*|lo.*'}[5m])) by (instance,job)) * 8 / 1000000 > 100
-    for: 5m
-    labels:
-      obj: nodes
-      team: Devops
-      severity: critical
-    annotations:
-      summary: "流入网络带宽持续5分钟高于100M. RX带宽使用率, 当前值为 {{ $value }}"
-      description: "流入网络带宽过高"
+      - alert: NodeInodeUsage
+        expr: node_filesystem_files_free{fstype!~"tmpfs|overlay|squashfs|ramfs"} / node_filesystem_files{fstype!~"tmpfs|overlay|squashfs|ramfs"} * 100 < 10 and node_filesystem_files{fstype!~"tmpfs|overlay|squashfs|ramfs"} > 0
+        for: 2m
+        labels:
+          obj: nodes
+          team: Devops
+          severity: critical
+        annotations:
+          summary: "主机 {{ $labels.instance }} 挂载点 {{ $labels.mountpoint }} 可用 Inode 不足 10%"
+          description: "主机 {{ $labels.instance }} 分区 {{ $labels.mountpoint }} 剩余可用 Inode 仅 {{ $value | printf \"%.1f\" }}%，可能导致无法创建新文件"
 
-  # 告警名：NodeTCPSession
-  # 监控什么：主机上当前已建立的 TCP 连接数
-  # 指标含义：node_netstat_Tcp_CurrEstab 就是当前 ESTABLISHED 状态的连接数
-  # 触发条件：> 1000，且持续 5 分钟
-  # 级别：severity: critical
-  # 触发后先查：ss -s / netstat 看连接数是不是在涨，是哪个服务、哪个远端 IP 在建连，
-  #   排除爬虫、压测、连接泄漏
-  # 怎么调：高并发机器把 1000 改成 5000；连接数本身波动大，for 不要改得太小
-  - alert: NodeTCPSession
-    expr: node_netstat_Tcp_CurrEstab > 5000
-    for: 5m
-    labels:
-      obj: nodes
-      team: Devops
-      severity: critical
-    annotations:
-      summary: "TCP_ESTABLISHED大于5000"
-      description: "TCP_ESTABLISHED过高, 当前值 {{ $value }}"
+      - alert: NodeMemoryUsage
+        expr: (node_memory_MemTotal_bytes - node_memory_MemAvailable_bytes) / node_memory_MemTotal_bytes * 100 > 90
+        for: 5m
+        labels:
+          obj: nodes
+          team: Devops
+          severity: critical
+        annotations:
+          summary: "主机 {{ $labels.instance }} 内存使用率超过 90%"
+          description: "主机 {{ $labels.instance }} 内存使用率达 {{ $value | printf \"%.1f\" }}%，存在 OOM 风险"
 
-# ============================================================
-# Prometheus 自身监控 prometheus — 监控对象：监控系统自己
-# 数据来源：Prometheus 自身指标 + 所有 job 的 up
-# 为什么要监控自己：监控挂了你自己都不知道，等于没监控，
-#   所以 PrometheusTargetMissing、PrometheusNotConnectedToAlertmanager 都是 critical
-# 本组共 9 条，前 3 条用 level，后 6 条用 severity，标签不统一，见上面通用说明
-# 原注释说合并自 embedded-exporter.yml，指这组是从 Prometheus 内置 exporter 的规则合过来的
-# ============================================================
-- name: prometheus
-  rules:
-  # 告警名：PrometheusTargetMissing
-  # 监控什么：任意一个采集目标是不是掉线了
-  # 指标含义：up 是所有 job 通用的抓取状态，0 表示抓不到
-  # 触发条件：任意目标连续 5 分钟抓不到
-  # 级别：severity: critical
-  # 触发后先查：先去 Prometheus -> Status -> Targets 页看 Error 列，
-  #   一般是目标容器停了、端口变了、或网络不通，再按 description 里的 job / instance 去查对应容器
-  - alert: PrometheusTargetMissing
-    expr: up == 0
-    for: 5m
-    labels:
-      obj: prometheus
-      team: Devops
-      severity: critical
-    annotations:
-      summary: Prometheus target missing
-      description: "普罗米修斯的target消失 ({{ $labels.job }} / {{ $labels.instance }})"
+      - alert: NodeIOPerformance
+        expr: (avg(irate(node_disk_io_time_seconds_total[5m])) by (instance, job) * 100) > 85
+        for: 2m
+        labels:
+          obj: nodes
+          team: Devops
+          severity: critical
+        annotations:
+          summary: "主机 {{ $labels.instance }} 磁盘 IO 繁忙度大于 85%"
+          description: "主机 {{ $labels.instance }} 磁盘 IO 使用率过高（当前值: {{ $value | printf \"%.1f\" }}%）"
 
-  # 告警名：PrometheusAllTargetsMissing
-  # 监控什么：某个 job 的所有 target 是不是全掉线了
-  # 指标含义：sum by (job) (up) 是把一个 job 下所有目标的 up 加起来，
-  #   等于 0 说明这个 job 一个活的都没有了
-  # 触发条件：整个 job 连续 5 分钟全掉
-  # 级别：severity: critical，比上一条更严重，上一条是“掉一个”，这条是“全掉”
-  # 触发后先查：先看这个 job 对应的服务是不是整体挂了，再看 Prometheus 配置里这个 job 的地址对不对
-  - alert: PrometheusAllTargetsMissing
-    expr: sum by (job) (up) == 0
-    for: 5m
-    labels:
-      obj: prometheus
-      team: Devops
-      severity: critical
-    annotations:
-      summary: "Prometheus job {{ $labels.job }} 所有 target 都不可达"
-      description: "整个 job 的 target 全部消失"
+      - alert: NodeNetworkBandwidth
+        expr: (sum(rate(node_network_receive_bytes_total{device!~"tap.*|veth.*|br.*|docker.*|virbr.*|lo.*"}[5m])) by (instance, job)) * 8 / 1000000 > 100
+        for: 5m
+        labels:
+          obj: nodes
+          team: Devops
+          severity: critical
+        annotations:
+          summary: "主机 {{ $labels.instance }} 入向带宽持续高于 100 Mbps"
+          description: "主机 {{ $labels.instance }} RX 入向网络带宽达 {{ $value | printf \"%.1f\" }} Mbps"
 
-  # 告警名：PrometheusConfigurationReloadFailure
-  # 监控什么：Prometheus 配置重载是不是成功了
-  # 指标含义：prometheus_config_last_reload_successful，1 表示上次重载成功，!= 1 就是失败
-  # 触发条件：重载失败后持续 5 分钟
-  # 级别：severity: warning，你改了配置但没生效，可能是新规则写错了，还在用旧配置跑
-  # 触发后先查：用 promtool check config 检查 prometheus.yml 语法，
-  #   再用 promtool check rules 检查这份 alert-rules.yml
-  - alert: PrometheusConfigurationReloadFailure
-    expr: prometheus_config_last_reload_successful != 1
-    for: 5m
-    labels:
-      obj: prometheus
-      team: Devops
-      severity: warning
-    annotations:
-      summary: Prometheus configuration reload failure
-      description: "配置文件重新加载失败"
+      - alert: NodeTCPSession
+        expr: node_netstat_Tcp_CurrEstab > 5000
+        for: 5m
+        labels:
+          obj: nodes
+          team: Devops
+          severity: critical
+        annotations:
+          summary: "主机 {{ $labels.instance }} TCP ESTABLISHED 连接数超过 5000"
+          description: "主机 {{ $labels.instance }} 当前已建立 TCP 连接数为 {{ $value | printf \"%.0f\" }}"
 
-  # 告警名：PrometheusRuleEvaluationFailures
-  # 监控什么：告警规则求值是不是失败了
-  # 指标含义：prometheus_rule_evaluation_failures_total 是累计失败次数，
-  #   increase([5m]) > 0 表示这 5 分钟内新出现过失败
-  # 触发条件：5 分钟内有新增失败
-  # 级别：severity: warning（本组从这条开始用 severity，和前面 3 条不统一）
-  # 注意：for: 0m 表示一满足就立即触发，没有防抖，一条规则写错可能连续刷屏
-  # 触发后先查：去 Prometheus -> Status -> Rules 页，看具体是哪条规则报错，
-  #   一般是 PromQL 写错、指标名不对、或标签名不存在
-  - alert: PrometheusRuleEvaluationFailures
-    expr: increase(prometheus_rule_evaluation_failures_total[5m]) > 0
-    for: 0m
-    labels:
-      severity: warning
-    annotations:
-      summary: "Prometheus 规则评估失败 ({{ $labels.instance }})"
-      description: "规则评估出现失败，请检查规则语法/指标"
+  # ============================================================
+  # 3. Prometheus 自身状态监控
+  # ============================================================
+  - name: prometheus
+    rules:
+      # 排除已有专属存活告警 (NodeDown / MinIOUp / CadvisorDown) 的 job，避免重复发送两张卡片
+      - alert: PrometheusTargetMissing
+        expr: up{job!~"Node|minio-job|Containers"} == 0
+        for: 5m
+        labels:
+          obj: prometheus
+          team: Devops
+          severity: critical
+        annotations:
+          summary: "Prometheus 采集目标离线 ({{ $labels.job }})"
+          description: "Prometheus 连续 5 分钟无法抓取目标 ({{ $labels.job }} / {{ $labels.instance }})"
 
-  # 告警名：PrometheusNotConnectedToAlertmanager
-  # 监控什么：Prometheus 有没有发现可用的 Alertmanager
-  # 指标含义：prometheus_notifications_alertmanagers_discovered 是发现的 Alertmanager 数量，
-  #   < 1 就是一个都没发现
-  # 触发条件：连续 5 分钟都没发现
-  # 级别：severity: critical，告警链路已断，Prometheus 算出告警也发不出去，飞书收不到
-  # 触发后先查：先看 prometheus.yml 里 alerting.alertmanagers 的地址对不对，
-  #   再看 Alertmanager 容器在不在、9093 端口通不通
-  - alert: PrometheusNotConnectedToAlertmanager
-    expr: prometheus_notifications_alertmanagers_discovered < 1
-    for: 5m
-    labels:
-      severity: critical
-    annotations:
-      summary: "Prometheus 未发现 Alertmanager"
-      description: "Prometheus 没有可用的 Alertmanager，告警无法发出"
+      - alert: PrometheusAllTargetsMissing
+        expr: sum by (job) (up) == 0
+        for: 5m
+        labels:
+          obj: prometheus
+          team: Devops
+          severity: critical
+        annotations:
+          summary: "Prometheus 任务 {{ $labels.job }} 所有目标均不可达"
+          description: "任务 {{ $labels.job }} 下全部采集目标连续 5 分钟不可达"
 
-  # 告警名：PrometheusErrorSendingAlertsToAnyAlertmanager
-  # 监控什么：Prometheus 发给 Alertmanager 的告警失败率
-  # 指标含义：errors / sent * 100 就是失败率，min without (alertmanager) 是取所有 Alertmanager 里最小的那个，
-  #   意思是“只要还有一个 Alertmanager 能收到，就算没全失败”，超过 3% 才报警
-  # 触发条件：失败率 > 3%，且持续 5 分钟
-  # 级别：severity: warning
-  # 触发后先查：先看 Alertmanager 日志有没有报错，再看网络、再看 Alertmanager 是不是重启了
-  - alert: PrometheusErrorSendingAlertsToAnyAlertmanager
-    expr: min without (alertmanager) (rate(prometheus_notifications_errors_total[5m]) / rate(prometheus_notifications_sent_total[5m])) * 100 > 3
-    for: 5m
-    labels:
-      severity: warning
-    annotations:
-      summary: "Prometheus 发送告警失败率 > 3%"
-      description: "告警发送到 Alertmanager 时出现错误"
+      - alert: PrometheusConfigurationReloadFailure
+        expr: prometheus_config_last_reload_successful != 1
+        for: 5m
+        labels:
+          obj: prometheus
+          team: Devops
+          severity: warning
+        annotations:
+          summary: "Prometheus 配置热重载失败"
+          description: "Prometheus 最近一次配置文件重新加载失败，请执行 promtool check 检查语法"
 
-  # 告警名：PrometheusTsdbCompactionsFailed
-  # 监控什么：Prometheus TSDB 数据压缩是不是失败了
-  # 指标含义：prometheus_tsdb_compactions_failed_total 是累计压缩失败次数，
-  #   increase([10m]) > 0 表示这 10 分钟内新出现过失败
-  # 触发条件：10 分钟内有新增失败
-  # 级别：severity: warning
-  # 注意：for: 0m，立即触发
-  # 触发后先查：看磁盘空间够不够、磁盘有没有只读、Prometheus 日志里 compaction 报错的具体原因
-  - alert: PrometheusTsdbCompactionsFailed
-    expr: increase(prometheus_tsdb_compactions_failed_total[10m]) > 0
-    for: 0m
-    labels:
-      severity: warning
-    annotations:
-      summary: "Prometheus TSDB 压缩失败"
-      description: "TSDB compaction 失败，关注磁盘/存储"
+      - alert: PrometheusRuleEvaluationFailures
+        expr: increase(prometheus_rule_evaluation_failures_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Prometheus 告警规则评估失败 ({{ $labels.instance }})"
+          description: "5 分钟内出现规则求值错误，请检查 Prometheus -> Status -> Rules 页面"
 
-  # 告警名：PrometheusTsdbReloadFailures
-  # 监控什么：Prometheus TSDB 数据块重载是不是失败了
-  # 指标含义：prometheus_tsdb_reloads_failures_total 是累计重载失败次数，
-  #   increase([10m]) > 0 表示这 10 分钟内新出现过失败
-  # 触发条件：10 分钟内有新增失败
-  # 级别：severity: warning
-  # 注意：for: 0m，立即触发
-  # 触发后先查：看数据目录 /prometheus 有没有损坏、权限对不对、磁盘有没有问题
-  - alert: PrometheusTsdbReloadFailures
-    expr: increase(prometheus_tsdb_reloads_failures_total[10m]) > 0
-    for: 0m
-    labels:
-      severity: warning
-    annotations:
-      summary: "Prometheus TSDB reload 失败"
-      description: "TSDB block reload 出错"
+      - alert: PrometheusNotConnectedToAlertmanager
+        expr: prometheus_notifications_alertmanagers_discovered < 1
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Prometheus 未连接到任何 Alertmanager"
+          description: "Prometheus 连续 5 分钟未发现可用的 Alertmanager，告警通知链路中断"
 
-  # 告警名：PrometheusTargetScrapeOutOfOrder
-  # 监控什么：抓取到的样本时间是不是乱序了
-  # 指标含义：prometheus_target_scrapes_sample_out_of_order_total 是累计乱序样本数，
-  #   increase([5m]) > 3 表示这 5 分钟内新增乱序样本超过 3 个
-  # 触发条件：5 分钟内新增乱序 > 3
-  # 级别：severity: warning
-  # 注意：for: 0m，立即触发
-  # 触发后先查：一般和 remote_write、目标时钟不同步、或目标重复上报有关，
-  #   先看目标时间对不对，再看是不是有两个 Prometheus 在同时写同一个目标
-  - alert: PrometheusTargetScrapeOutOfOrder
-    expr: increase(prometheus_target_scrapes_sample_out_of_order_total[5m]) > 3
-    for: 0m
-    labels:
-      severity: warning
-    annotations:
-      summary: "Prometheus 抓取样本乱序"
-      description: "检测到乱序样本，可能与 remote_write 有关"
+      - alert: PrometheusErrorSendingAlertsToAnyAlertmanager
+        expr: min without (alertmanager) (rate(prometheus_notifications_errors_total[5m]) / rate(prometheus_notifications_sent_total[5m])) * 100 > 3
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Prometheus 发送告警到 Alertmanager 失败率 > 3%"
+          description: "告警推送失败率达 {{ $value | printf \"%.1f\" }}%，请检查 Alertmanager 状态与日志"
 
-# ============================================================
-# MySQL mysql — 监控对象：MySQL 数据库
-# 数据来源：mysqld_exporter，指标名前缀 mysql_
-# 前提：prometheus.yml 里必须有 mysqld_exporter 的 job，否则这组 7 条全都不会触发，
-#   而且 up 指标里不会出现 mysql_up，要先确认 exporter 在跑
-# 本组共 7 条，级别都用 severity
-# ============================================================
-- name: mysql
-  rules:
-  # 告警名：MysqlDown
-  # 监控什么：MySQL 是不是还活着
-  # 指标含义：mysql_up 是 exporter 自己上报的，1 表示 MySQL 通，0 表示不通
-  # 触发条件：一不通就触发
-  # 级别：severity: critical
-  # 注意：for: 0m，立即触发，没有防抖，网络抖一下也可能误报，想防抖可以改成 for: 1m
-  # 触发后先查：先看 MySQL 进程在不在、端口通不通，再看错误日志
-  - alert: MysqlDown
-    expr: mysql_up == 0
-    for: 0m
-    labels:
-      severity: critical
-    annotations:
-      summary: MySQL down (instance {{ $labels.instance }})
-      description: "MySQL实例下线"
+      - alert: PrometheusTsdbCompactionsFailed
+        expr: increase(prometheus_tsdb_compactions_failed_total[10m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Prometheus TSDB 数据压缩失败"
+          description: "10 分钟内发生 TSDB compaction 失败，请检查磁盘剩余空间与读写权限"
 
-  # 告警名：MysqlTooManyConnections
-  # 监控什么：MySQL 当前连接数占最大连接数的比例
-  # 指标含义：threads_connected / max_connections * 100，
-  #   max_connections 是 MySQL 配置里的最大连接数
-  # 触发条件：占比 > 80%，且持续 2 分钟
-  # 级别：severity: warning
-  # 触发后先查：show processlist 看是哪些连接在占着，有没有慢查询、连接泄漏、没关闭的连接
-  # 怎么调：连接数本身就高就把 80 改成 90，或把 max_connections 调大
-  - alert: MysqlTooManyConnections
-    expr: mysql_global_status_threads_connected / mysql_global_variables_max_connections * 100 > 80
-    for: 2m
-    labels:
-      severity: warning
-    annotations:
-      summary: MySQL too many connections (> 80%)
-      description: "mysql连接数过多, 当前值: {{ $value }}%"
+      - alert: PrometheusTsdbReloadFailures
+        expr: increase(prometheus_tsdb_reloads_failures_total[10m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Prometheus TSDB 数据块重载失败"
+          description: "10 分钟内发生 TSDB block reload 错误，请检查 /prometheus 数据目录健康状况"
 
-  # 告警名：MysqlRestarted
-  # 监控什么：MySQL 是不是刚重启过
-  # 指标含义：mysql_global_status_uptime 是 MySQL 启动以来运行的秒数，
-  #   < 60 表示 1 分钟前才刚启动
-  # 触发条件：一检测到 uptime < 60 就触发
-  # 级别：severity: info，只记录，不用半夜起来，但要知道它重启过
-  # 注意：for: 0m，立即触发；这条不是“故障”，是“提醒你它重启了”，
-  #   触发后要去查为什么重启，是 OOM、崩溃、还是人为重启
-  # 触发后先查：MySQL 错误日志、dmesg 有没有 OOM、系统有没有重启
-  - alert: MysqlRestarted
-    expr: mysql_global_status_uptime < 60
-    for: 0m
-    labels:
-      severity: info
-    annotations:
-      summary: MySQL restarted (instance {{ $labels.instance }})
-      description: "MySQL实例发生重启"
+      - alert: PrometheusTargetScrapeOutOfOrder
+        expr: increase(prometheus_target_scrapes_sample_out_of_order_total[5m]) > 3
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Prometheus 抓取到乱序时间样本"
+          description: "5 分钟内新增乱序样本超过 3 个，请检查被监控主机时钟同步（NTP）或重复抓取配置"
 
-  # 告警名：MysqlHighQps
-  # 监控什么：MySQL 每秒查询数（QPS）是不是异常高
-  # 指标含义：mysql_global_status_questions 是累计查询总数，
-  #   irate([1m]) 算 1 分钟内的每秒查询数
-  # 触发条件：QPS > 10000，且持续 2 分钟
-  # 级别：severity: info，只记录，QPS 高本身不一定是坏事，可能是业务高峰
-  # 触发后先查：结合慢查询、CPU、连接数一起看，是业务涨了还是有人在刷库、SQL 没走索引
-  # 怎么调：业务量本身就大就把 10000 改成 20000 或 50000
-  - alert: MysqlHighQps
-    expr: irate(mysql_global_status_questions[1m]) > 10000
-    for: 2m
-    labels:
-      severity: info
-    annotations:
-      summary: MySQL High QPS (instance {{ $labels.instance }})
-      description: "MySQL QPS 异常高 (> 10k). VALUE = {{ $value }}"
+  # ============================================================
+  # 4. MySQL 数据库监控（接入 mysqld_exporter 后自动生效）
+  # ============================================================
+  - name: mysql
+    rules:
+      - alert: MysqlDown
+        expr: mysql_up == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "MySQL 实例离线 ({{ $labels.instance }})"
+          description: "MySQL 实例 {{ $labels.instance }} 连续 1 分钟不可达"
 
-  # 告警名：MysqlTooManyOpenFiles
-  # 监控什么：MySQL 打开的文件数占上限的比例
-  # 指标含义：innodb_num_open_files / open_files_limit * 100，
-  #   open_files_limit 是 MySQL 允许打开的最大文件数
-  # 触发条件：占比 > 75%，且持续 2 分钟
-  # 级别：severity: warning
-  # 触发后先查：表数量是不是太多、有没有大量临时表，再看 open_files_limit 需不需要调大
-  - alert: MysqlTooManyOpenFiles
-    expr: mysql_global_status_innodb_num_open_files / mysql_global_variables_open_files_limit * 100 > 75
-    for: 2m
-    labels:
-      severity: warning
-    annotations:
-      summary: MySQL too many open files (instance {{ $labels.instance }})
-      description: "MySQL 打开文件数过高. VALUE = {{ $value }}"
+      - alert: MysqlTooManyConnections
+        expr: mysql_global_status_threads_connected / mysql_global_variables_max_connections * 100 > 80
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "MySQL 连接数使用率超过 80% ({{ $labels.instance }})"
+          description: "当前 MySQL 连接数占比为 {{ $value | printf \"%.1f\" }}%"
 
-  # 告警名：MysqlInnodbForceRecoveryIsEnabled
-  # 监控什么：MySQL 是不是开了 innodb_force_recovery（强制恢复模式）
-  # 指标含义：innodb_force_recovery 是 MySQL 的启动参数，正常是 0，
-  #   != 0 表示开了强制恢复，数据库处于“只读 / 不可写”的抢救状态
-  # 触发条件：!= 0，且持续 2 分钟
-  # 级别：severity: warning，实际上要按 critical 处理，数据有损坏风险
-  # 触发后先查：立即确认是谁、为什么开了这个模式，先备份数据，再按 MySQL 官方流程处理，
-  #   不要直接改回 0 就重启
-  - alert: MysqlInnodbForceRecoveryIsEnabled
-    expr: mysql_global_variables_innodb_force_recovery != 0
-    for: 2m
-    labels:
-      severity: warning
-    annotations:
-      summary: MySQL InnoDB Force Recovery is enabled (instance {{ $labels.instance }})
-      description: "MySQL 开启了 innodb_force_recovery，请立即处理"
+      - alert: MysqlRestarted
+        expr: mysql_global_status_uptime < 60
+        for: 0m
+        labels:
+          severity: info
+        annotations:
+          summary: "MySQL 实例发生重启 ({{ $labels.instance }})"
+          description: "MySQL 实例运行时间不足 60 秒，刚刚发生过重启"
 
-  # 告警名：MysqlInnodbHistory_lenTooLong
-  # 监控什么：InnoDB undo log 的 history_len 是不是太长了
-  # 指标含义：trx_rseg_history_len 是未清理的历史版本数，越大说明长事务越多、
-  #   undo 积压越严重，查询会变慢
-  # 触发条件：> 50000，且持续 2 分钟
-  # 级别：severity: warning
-  # 触发后先查：show engine innodb status 看有没有长事务、未提交的事务，
-  #   再看是哪个应用在开长事务
-  - alert: MysqlInnodbHistory_lenTooLong
-    expr: mysql_info_schema_innodb_metrics_transaction_trx_rseg_history_len > 50000
-    for: 2m
-    labels:
-      severity: warning
-    annotations:
-      summary: MySQL InnoDB history_len too long (instance {{ $labels.instance }})
-      description: "undo log history_len 过长. VALUE = {{ $value }}"
+      - alert: MysqlHighQps
+        expr: irate(mysql_global_status_questions[1m]) > 10000
+        for: 2m
+        labels:
+          severity: info
+        annotations:
+          summary: "MySQL QPS 超过 10000 ({{ $labels.instance }})"
+          description: "当前 MySQL QPS 为 {{ $value | printf \"%.0f\" }}"
 
-# ============================================================
-# Redis redis — 监控对象：Redis 缓存
-# 数据来源：redis_exporter，指标名前缀 redis_
-# 前提：prometheus.yml 里必须有 redis_exporter 的 job，否则这组 5 条全都不会触发
-# 本组共 5 条，级别都用 severity
-# 原注释说已删除重复的 testRedisOutOfSystemMemory，意思是之前有两条重复的内存规则，
-#   现在只留了一条 RedisOutOfSystemMemory
-# ============================================================
-- name: redis
-  rules:
-  # 告警名：RedisDown
-  # 监控什么：Redis 是不是还活着
-  # 指标含义：redis_up 是 exporter 自己上报的，1 表示 Redis 通，0 表示不通
-  # 触发条件：一不通就触发
-  # 级别：severity: critical
-  # 注意：for: 0m，立即触发，没有防抖，网络抖一下也可能误报，想防抖可以改成 for: 1m
-  # 触发后先查：先看 Redis 进程在不在、端口通不通，再看 Redis 日志
-  - alert: RedisDown
-    expr: redis_up == 0
-    for: 0m
-    labels:
-      severity: critical
-    annotations:
-      summary: Redis down (instance {{ $labels.instance }})
-      description: "Redis实例下线"
+      - alert: MysqlTooManyOpenFiles
+        expr: mysql_global_status_innodb_num_open_files / mysql_global_variables_open_files_limit * 100 > 75
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "MySQL 打开文件数占比超过 75% ({{ $labels.instance }})"
+          description: "当前 MySQL 打开文件数占比为 {{ $value | printf \"%.1f\" }}%"
 
-  # 告警名：RedisOutOfSystemMemory
-  # 监控什么：Redis 占用的内存占系统总内存的比例
-  # 指标含义：redis_memory_used_bytes / redis_total_system_memory_bytes * 100，
-  #   分母是系统总内存，不是 Redis 自己配置的 maxmemory
-  # 触发条件：占比 > 90%，且持续 2 分钟
-  # 级别：severity: warning
-  # 触发后先查：看是哪些 key 在涨、过期策略对不对、有没有大 key，再考虑加内存或清理
-  - alert: RedisOutOfSystemMemory
-    expr: redis_memory_used_bytes / redis_total_system_memory_bytes * 100 > 90
-    for: 2m
-    labels:
-      severity: warning
-    annotations:
-      summary: Redis out of system memory (instance {{ $labels.instance }})
-      description: "Redis 内存使用超过系统内存的90% 当前值: {{ $value }}"
+      - alert: MysqlInnodbForceRecoveryIsEnabled
+        expr: mysql_global_variables_innodb_force_recovery != 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "MySQL 开启了 innodb_force_recovery ({{ $labels.instance }})"
+          description: "MySQL 处于强制恢复模式，请备份数据后按官方流程排查"
 
-  # 告警名：RedisOutOfConfiguredMaxmemory
-  # 监控什么：Redis 占用的内存占它自己配置的 maxmemory 的比例
-  # 指标含义：redis_memory_used_bytes / redis_memory_max_bytes * 100，
-  #   and redis_memory_max_bytes > 0 是排除“没配 maxmemory”的情况，
-  #   没配 maxmemory 时分母是 0，这条就不会触发
-  # 触发条件：占比 > 90%，且持续 2 分钟
-  # 级别：severity: warning
-  # 注意：这条和上一条是两回事，上一条是“占系统内存太多”，这条是“快到自己上限了”，
-  #   到上限后 Redis 会按淘汰策略开始删 key，业务可能丢缓存
-  # 触发后先查：看淘汰策略是什么、哪些 key 被淘汰了、要不要调大 maxmemory
-  - alert: RedisOutOfConfiguredMaxmemory
-    expr: redis_memory_used_bytes / redis_memory_max_bytes * 100 > 90 and redis_memory_max_bytes > 0
-    for: 2m
-    labels:
-      severity: warning
-    annotations:
-      summary: Redis out of configured maxmemory (instance {{ $labels.instance }})
-      description: "Redis 内存使用超过配置的 maxmemory 90% 当前值: {{ $value }}"
+      - alert: MysqlInnodbHistory_lenTooLong
+        expr: mysql_info_schema_innodb_metrics_transaction_trx_rseg_history_len > 50000
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "MySQL InnoDB undo history_len 过长 ({{ $labels.instance }})"
+          description: "当前 trx_rseg_history_len 为 {{ $value | printf \"%.0f\" }}，请排查未提交长事务"
 
-  # 告警名：RedisTooManyConnections
-  # 监控什么：Redis 当前连接数
-  # 指标含义：redis_connected_clients 就是当前连着的客户端数
-  # 触发条件：> 150，且持续 2 分钟
-  # 级别：severity: warning
-  # 触发后先查：看是哪些应用在建连，有没有连接泄漏、没关闭的连接
-  # 怎么调：业务量本身就大就把 150 改成 500 或 1000
-  - alert: RedisTooManyConnections
-    expr: redis_connected_clients > 150
-    for: 2m
-    labels:
-      severity: warning
-    annotations:
-      summary: Redis too many connections (instance {{ $labels.instance }})
-      description: "Redis连接数超过150, 当前值: {{ $value }}"
+  # ============================================================
+  # 5. Redis 监控（接入 redis_exporter 后自动生效）
+  # ============================================================
+  - name: redis
+    rules:
+      - alert: RedisDown
+        expr: redis_up == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Redis 实例离线 ({{ $labels.instance }})"
+          description: "Redis 实例 {{ $labels.instance }} 连续 1 分钟不可达"
 
-  # 告警名：RedisRejectedConnections
-  # 监控什么：Redis 是不是拒绝过连接
-  # 指标含义：redis_rejected_connections_total 是累计被拒绝的连接数，
-  #   increase([2m]) > 0 表示这 2 分钟内新出现过拒绝
-  # 触发条件：2 分钟内有新增拒绝就触发
-  # 级别：severity: critical，说明已经有客户端连不上了
-  # 注意：for: 0m，立即触发
-  # 触发后先查：先看 maxclients 够不够、连接数是不是到上限了，再看系统文件句柄够不够
-  - alert: RedisRejectedConnections
-    expr: increase(redis_rejected_connections_total[2m]) > 0
-    for: 0m
-    labels:
-      severity: critical
-    annotations:
-      summary: Redis rejected connections (instance {{ $labels.instance }})
-      description: "Redis拒绝了一些连接: {{ $value }}"
+      - alert: RedisOutOfSystemMemory
+        expr: redis_memory_used_bytes / redis_total_system_memory_bytes * 100 > 90
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Redis 占用系统内存超过 90% ({{ $labels.instance }})"
+          description: "当前 Redis 占用系统总内存的 {{ $value | printf \"%.1f\" }}%"
 
-# ============================================================
-# MinIO MinIO — 监控对象：MinIO 对象存储
-# 数据来源：job="minio-job"，即 MinIO 自带的 metrics 接口
-# 前提：prometheus.yml 里必须有 job_name 是 minio-job 的 job，否则这组 2 条全都不会触发
-# 本组共 4 条，级别都用 severity
-# 注意：MinIOUp / MinIODiskOffline 这两条没有写 for，默认就是 for: 0m，一满足就立即触发
-# 已合并：原来下面还有一组 MinioExporter，里面的磁盘离线和这里重复，
-#   已删掉重复的那条 MinioClusterDiskOffline，剩下节点离线和空间不足 2 条并进来了
-# ============================================================
-- name: MinIO
-  rules:
-  # 告警名：MinIOUp
-  # 监控什么：MinIO 实例是不是还活着
-  # 指标含义：up{job="minio-job"}，1 表示通，0 表示不通
-  # 触发条件：一不通就触发（没有 for，默认 0m）
-  # 级别：severity: critical
-  # 触发后先查：先看 MinIO 进程在不在、端口通不通，再看 MinIO 日志
-  - alert: MinIOUp
-    expr: up{job="minio-job"} == 0
-    labels:
-      severity: critical
-    annotations:
-      summary: "MinIO instance {{ $labels.instance }} is down"
-      description: "MinIO 实例{{ $labels.instance }}下线."
+      - alert: RedisOutOfConfiguredMaxmemory
+        expr: redis_memory_used_bytes / redis_memory_max_bytes * 100 > 90 and redis_memory_max_bytes > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Redis 内存超过 maxmemory 限额的 90% ({{ $labels.instance }})"
+          description: "当前 Redis 已使用配置 maxmemory 的 {{ $value | printf \"%.1f\" }}%"
 
-  # 告警名：MinIODiskOffline
-  # 监控什么：MinIO 集群里有没有离线的磁盘
-  # 指标含义：minio_cluster_drive_offline_total 是离线磁盘的数量
-  # 触发条件：>= 1，也就是至少 1 块盘离线就触发（没有 for，默认 0m）
-  # 级别：severity: warning
-  # 触发后先查：去 MinIO 控制台看是哪块盘离线，是磁盘坏了还是挂载掉了，再按 MinIO 流程处理，
-  #   不要直接拔盘
-  - alert: MinIODiskOffline
-    expr: minio_cluster_drive_offline_total{job="minio-job"} >= 1
-    labels:
-      severity: warning
-    annotations:
-      summary: "MinIO instance {{ $labels.instance }} has disk offline"
-      description: "MinIO 实例{{ $labels.instance }}下线了{{ $value }}磁盘."
+      - alert: RedisTooManyConnections
+        expr: redis_connected_clients > 150
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Redis 客户端连接数超过 150 ({{ $labels.instance }})"
+          description: "当前 Redis 连接客户端数为 {{ $value | printf \"%.0f\" }}"
 
+      - alert: RedisRejectedConnections
+        expr: increase(redis_rejected_connections_total[2m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Redis 出现拒绝连接 ({{ $labels.instance }})"
+          description: "2 分钟内 Redis 拒绝了 {{ $value | printf \"%.0f\" }} 次客户端连接，请检查 maxclients"
 
-# 告警名：MinioNodeDiskOffline
-# 监控什么：MinIO 集群里有没有离线的节点
-# 指标含义：minio_cluster_nodes_offline_total 是离线节点的数量
-  # 已修正：summary 原来写的是 node disk offline，但指标是 nodes_offline_total，
-  #   实际监控的是节点离线，不是磁盘离线，已改成 node offline
-# 触发条件：> 0，且持续 1 分钟
-# 级别：severity: critical
-# 触发后先查：先看离线的节点是哪个，再看节点进程、网络、磁盘是不是都正常
-  - alert: MinioNodeDiskOffline
-    expr: minio_cluster_nodes_offline_total > 0
-    for: 1m
-    labels:
-      severity: critical
-    annotations:
-      summary: Minio node offline (instance {{ $labels.instance }})
-      description: "Minio 节点离线. VALUE = {{ $value }}"
+  # ============================================================
+  # 6. MinIO 对象存储监控 (job="minio-job")
+  # ============================================================
+  - name: MinIO
+    rules:
+      - alert: MinIOUp
+        expr: up{job="minio-job"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "MinIO 实例 {{ $labels.instance }} 离线"
+          description: "MinIO 实例 {{ $labels.instance }} 已连续 1 分钟不可达"
 
+      - alert: MinIODiskOffline
+        expr: minio_cluster_drive_offline_total{job="minio-job"} >= 1
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "MinIO 实例 {{ $labels.instance }} 存在离线磁盘"
+          description: "MinIO 实例 {{ $labels.instance }} 当前离线磁盘数: {{ $value | printf \"%.0f\" }}"
 
-# 告警名：MinioDiskSpaceUsage
-# 监控什么：MinIO 集群剩余空间占比
-# 指标含义：minio_cluster_capacity_raw_free_bytes / minio_cluster_capacity_raw_total_bytes * 100，
-# 就是剩余空间占总容量的百分比
-# 触发条件：剩余 < 10%
-# 级别：severity: warning
-  # 已合并：重复的 MinioClusterDiskOffline 已删掉，只留这一条，级别保持 warning
-# 注意：for: 0m，立即触发，没有防抖
-# 触发后先查：看是哪些桶在涨、要不要清理旧对象、要不要扩容
-  - alert: MinioDiskSpaceUsage
-    expr: minio_cluster_capacity_raw_free_bytes / minio_cluster_capacity_raw_total_bytes * 100 < 10
-    for: 0m
-    labels:
-      severity: warning
-    annotations:
-      summary: Minio disk space usage (instance {{ $labels.instance }})
-      description: "Minio 可用空间不足 10%. VALUE = {{ $value }}"
-# ============================================================
-- name: Docker.rules
-  rules:
-# ---- 存活 ----
-# 告警名：CadvisorDown
-# 监控什么：cAdvisor 自己是不是还活着
-# 指标含义：up{job="Containers"}，1 表示 Prometheus 能抓到 cAdvisor，0 表示抓不到
-# 触发条件：连续 1 分钟抓不到
-# 级别：severity: critical，cAdvisor 挂了下面所有容器规则都没数据了
-# 触发后先查：docker compose ps / logs 看 cadvisor 容器在不在，再看 8080 端口通不通
-# 注意：这里 job 名是 Containers，大小写要和 prometheus.yml 里完全一致，
-# 写成 containers 或 cadvisor 都会导致这条永远不触发
-  - alert: CadvisorDown
-    expr: up{job="Containers"} == 0
-    for: 1m
-    labels:
-      severity: critical
-    annotations:
-      summary: 'cAdvisor 不可用'
-      description: "cAdvisor 实例【{{ $labels.instance }}】已下线，容器指标将中断"
+      - alert: MinioNodeDiskOffline
+        expr: minio_cluster_nodes_offline_total > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "MinIO 集群存在离线节点 ({{ $labels.instance }})"
+          description: "MinIO 当前离线节点数: {{ $value | printf \"%.0f\" }}"
 
-# 告警名：ContainerKilled
-# 监控什么：某个容器是不是消失了
-# 指标含义：container_last_seen 是 cAdvisor 最后一次看到这个容器的时间戳，
-# time() - 它就是“这个容器已经多久没出现了”，单位是秒
-# 触发条件：消失超过 60 秒，且持续 1 分钟
-# 级别：severity: critical
-# 触发后先查：docker ps -a 看容器是不是被删了、退出了，再看 docker logs 找退出原因
-# 注意：容器正常停止、升级、重建也会触发这条，想少误报可以把 60 改成 300，
-# 或在 Alertmanager 里对正常下线的容器做静默
-  - alert: ContainerKilled
-    expr: time() - container_last_seen{name!=""} > 60
-    for: 1m
-    labels:
-      severity: critical
-    annotations:
-      summary: "容器消失"
-      description: "容器【{{ $labels.name }}】在主机【{{ $labels.instance }}】上已消失超过60秒"
+      - alert: MinioDiskSpaceUsage
+        expr: minio_cluster_capacity_raw_free_bytes / minio_cluster_capacity_raw_total_bytes * 100 < 10
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "MinIO 可用存储空间不足 10% ({{ $labels.instance }})"
+          description: "MinIO 当前剩余空间占比仅 {{ $value | printf \"%.1f\" }}%"
 
-# 告警名：ContainerAbsent
-# 监控什么：cAdvisor 是不是一个容器数据都没有了
-# 指标含义：absent(container_last_seen{name!=""})，有数据时返回空（不触发），
-# 完全没数据时返回 1（触发）
-# 触发条件：连续 5 分钟都没有任何容器数据
-# 级别：severity: critical
-# 触发后先查：先看 cAdvisor 在不在（上面那条 CadvisorDown），再看 docker.sock 挂载对不对，
-# cAdvisor 拿不到 docker.sock 就看不到任何容器
-# 注意：absent 没有 instance / name 标签，飞书卡片上看不到是哪个主机，
-# 要结合 CadvisorDown 一起看
-  - alert: ContainerAbsent
-    expr: absent(container_last_seen{name!=""})
-    for: 5m
-    labels:
-      severity: critical
-    annotations:
-      summary: "容器指标全部缺失"
-      description: "cAdvisor 没有任何容器数据"
+  # ============================================================
+  # 7. Docker 容器性能与通用状态监控 (job="Containers")
+  # ============================================================
+  - name: Docker.rules
+    rules:
+      - alert: CadvisorDown
+        expr: up{job="Containers"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "cAdvisor 实例 {{ $labels.instance }} 不可用"
+          description: "主机 {{ $labels.instance }} 上的 cAdvisor 已离线，容器监控指标中断"
 
-# 告警名：ContainerRestarting
-# 监控什么：某个容器是不是在频繁重启
-# 指标含义：container_start_time_seconds 是容器启动时间戳，
-# changes([1h]) 是 1 小时内这个值变化了几次，也就是重启了几次
-# 触发条件：1 小时内重启超过 3 次
-# 级别：severity: warning
-# 注意：for: 0m，立即触发
-# 触发后先查：docker logs 看容器为什么退出，是配置错、依赖没起来、还是 OOM 被杀了
-  - alert: ContainerRestarting
-    expr: changes(container_start_time_seconds{name!=""}[1h]) > 3
-    for: 0m
-    labels:
-      severity: warning
-    annotations:
-      summary: "容器频繁重启"
-      description: "容器【{{ $labels.name }}】1小时内重启超过3次 (当前 {{ $value }} 次)"
+      # label_replace 同步生成 container 标签，以便与关键容器的 ContainerDown 抑制规则精确匹配
+      - alert: ContainerKilled
+        expr: label_replace(time() - container_last_seen{name!=""} > 60, "container", "$1", "name", "(.*)")
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "容器 {{ $labels.name }} 已消失 ({{ $labels.instance }})"
+          description: "容器【{{ $labels.name }}】在主机【{{ $labels.instance }}】上已停止或被移除"
 
-# ---- CPU ----
-# 告警名：ContainerCpuUsage
-# 监控什么：单个容器的 CPU 使用率
-# 指标含义：container_cpu_usage_seconds_total 是容器累计用的 CPU 时间，
-# rate([5m]) 算 5 分钟平均每秒用多少核，*100 转成百分比
-# 触发条件：> 80%，且持续 5 分钟
-# 级别：severity: warning
-# 注意：这里的 80% 是“占 1 核的 80%”，也就是 0.8 核，不是占整机 CPU 的 80%；
-# 多核容器正常跑满 2 核时，这条会一直触发，想按核数报警要改成 > 150 或 > 200
-# 触发后先查：docker logs 看该容器日志，有没有死循环、慢请求、大批量任务
-  - alert: ContainerCpuUsage
-    expr: sum by(instance, name) (rate(container_cpu_usage_seconds_total{name!=""}[5m])) * 100 > 200
-    for: 5m
-    labels:
-      severity: warning
-    annotations:
-      summary: "容器 CPU 使用过高"
-      description: "容器【{{ $labels.name }}】CPU 使用率超过 200% (当前 {{ $value }}%)"
-# 指标含义: 分子是 5 分钟平均每秒用多少核；分母是容器的 CPU 限额（quota / period，单位核）；相除 *100 就是占限额的百分比
-# 触发条件: 超过限额的 80%，且持续 5 分钟
-# 注意: 只对设了 CPU 限额的容器生效；没设限额的容器 quota 是 0，会被 > 0 过滤掉，不在这条的覆盖范围内
-# 触发后先看: docker logs 看该容器日志，有没有死循环、慢请求、大量重复任务
-  - alert: ContainerLimitCpuUsage
-    expr: sum by (instance, name) (rate(container_cpu_usage_seconds_total{name!=""}[5m])) / (sum by (instance, name) (container_spec_cpu_quota{name!=""} / container_spec_cpu_period{name!=""}) > 0) * 100 > 80
-    for: 5m
-    labels:
-      severity: warning
-    annotations:
-      summary: "容器 CPU 使用过高"
-      description: "容器 {{ $labels.name }} CPU 使用率超过限额的 80%（当前 {{ $value }}%）"
+      - alert: ContainerAbsent
+        expr: absent(container_last_seen{name!=""})
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "容器监控指标全部缺失"
+          description: "Prometheus 连续 5 分钟未收到任何容器指标，请检查 cAdvisor 与 docker.sock 挂载"
 
-# ---- 内存 ----
-# 告警名：ContainerMemoryUsage
-# 监控什么：单个容器的内存占用占它上限的比例
-# 指标含义：container_memory_working_set_bytes 是容器真实在用的内存（工作集），
-# 除以 container_spec_memory_limit_bytes（容器设的内存上限），*100 转成百分比
-# 触发条件：占比 > 80%，且持续 5 分钟
-# 级别：severity: warning
-# 注意：分母加了 > 0 过滤，没设 limit 的容器不会触发这条，想监控没设 limit 的容器看下面那条
-# 触发后先查：是不是内存泄漏（越跑越大不释放），还是 limit 设得太小
-# 常见误报：Java、Go 这类有堆内存的服务，启动后就会占到上限附近，属于正常，
-# 要结合看有没有 OOM 或重启再判断
-  - alert: ContainerMemoryUsage
-    expr: |
-      (sum by(instance, name) (container_memory_working_set_bytes{name!=""})
-      / sum by(instance, name) (container_spec_memory_limit_bytes{name!=""} > 0)) * 100 > 80
-    for: 5m
-    labels:
-      severity: warning
-    annotations:
-      summary: "容器内存使用过高(相对限额)"
-      description: "容器【{{ $labels.name }}】内存使用超过限额的 80% (当前 {{ $value }}%)"
+      - alert: ContainerRestarting
+        expr: changes(container_start_time_seconds{name!=""}[1h]) > 3
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "容器 {{ $labels.name }} 频繁重启"
+          description: "容器【{{ $labels.name }}】在主机【{{ $labels.instance }}】上 1 小时内重启 {{ $value | printf \"%.0f\" }} 次"
 
-# 告警名：ContainerHighMemoryNoLimit
-# 监控什么：没设内存上限的容器的绝对内存用量
-# 指标含义：container_memory_working_set_bytes 除以 1024 三次，就是 GB 数
-# 触发条件：工作集 > 4 GB，且持续 10 分钟
-# 级别：severity: warning
-# 触发后先查：这个容器是不是没设 limit 导致越吃越多，先给它设 limit，再查有没有泄漏
-# 怎么调：小容器把 4 改成 2，大服务把 4 改成 8
-  - alert: ContainerHighMemoryNoLimit
-    expr: sum by(instance, name) (container_memory_working_set_bytes{name!=""}) / 1024 / 1024 / 1024 > 8
-    for: 10m
-    labels:
-      severity: warning
-    annotations:
-      summary: "容器内存使用过高(无限制容器)"
-      description: "容器【{{ $labels.name }}】内存工作集超过 8GB (当前 {{ $value }} GB)"
+      - alert: ContainerCpuUsage
+        expr: sum by (instance, name) (rate(container_cpu_usage_seconds_total{name!=""}[5m])) * 100 > 200
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "容器 {{ $labels.name }} CPU 使用超过 2 核"
+          description: "容器【{{ $labels.name }}】CPU 使用率达 {{ $value | printf \"%.1f\" }}%（超过 200%）"
 
-# ---- 磁盘 IO / IOPS ----
-# 告警名：ContainerHighDiskRead
-# 监控什么：单个容器的磁盘读吞吐
-# 指标含义：container_fs_reads_bytes_total 是累计读了多少字节，
-# rate([5m]) 算 5 分钟平均每秒读多少字节，除以 1024 两次就是 MB/s
-# 触发条件：读 > 50 MB/s，且持续 10 分钟
-# 级别：severity: warning
-# 触发后先查：看容器在读什么，是正常批量任务还是日志 / 数据库在狂读
-  - alert: ContainerHighDiskRead
-    expr: sum by(instance, name) (rate(container_fs_reads_bytes_total{name!=""}[5m])) / 1024 / 1024 > 50
-    for: 10m
-    labels:
-      severity: warning
-    annotations:
-      summary: "容器磁盘读吞吐过高"
-      description: "容器【{{ $labels.name }}】磁盘读取超过 50MB/s (当前 {{ $value }} MB/s)"
+      - alert: ContainerLimitCpuUsage
+        expr: sum by (instance, name) (rate(container_cpu_usage_seconds_total{name!=""}[5m])) / (sum by (instance, name) (container_spec_cpu_quota{name!=""} / container_spec_cpu_period{name!=""}) > 0) * 100 > 80
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "容器 {{ $labels.name }} CPU 超过配额的 80%"
+          description: "容器【{{ $labels.name }}】CPU 使用达限额的 {{ $value | printf \"%.1f\" }}%"
 
-# 告警名：ContainerHighDiskWrite
-# 监控什么：单个容器的磁盘写吞吐
-# 指标含义：container_fs_writes_bytes_total 是累计写了多少字节，
-# rate([5m]) 算 5 分钟平均每秒写多少字节，除以 1024 两次就是 MB/s
-# 触发条件：写 > 50 MB/s，且持续 10 分钟
-# 级别：severity: warning
-# 触发后先查：看容器在写什么，是日志没轮转、还是数据库在大量写、还是临时文件在涨
-  - alert: ContainerHighDiskWrite
-    expr: sum by(instance, name) (rate(container_fs_writes_bytes_total{name!=""}[5m])) / 1024 / 1024 > 50
-    for: 10m
-    labels:
-      severity: warning
-    annotations:
-      summary: "容器磁盘写吞吐过高"
-      description: "容器【{{ $labels.name }}】磁盘写入超过 50MB/s (当前 {{ $value }} MB/s)"
+      - alert: ContainerMemoryUsage
+        expr: |
+          (sum by (instance, name) (container_memory_working_set_bytes{name!=""})
+          / sum by (instance, name) (container_spec_memory_limit_bytes{name!=""} > 0)) * 100 > 80
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "容器 {{ $labels.name }} 内存超过限额的 80%"
+          description: "容器【{{ $labels.name }}】内存使用达限额的 {{ $value | printf \"%.1f\" }}%"
 
-# 告警名：ContainerHighIOPS
-# 监控什么：单个容器的磁盘读写次数（IOPS）
-# 指标含义：container_fs_reads_total + container_fs_writes_total 是累计读写次数，
-# rate([5m]) 算 5 分钟平均每秒读写多少次
-# 触发条件：IOPS > 5000，且持续 10 分钟
-# 级别：severity: warning
-# 触发后先查：结合上面两条吞吐一起看，是小文件大量读写还是大文件连续读写，
-# 再看磁盘本身扛不扛得住
-  - alert: ContainerHighIOPS
-    expr: sum by(instance, name) (rate(container_fs_reads_total{name!=""}[5m]) + rate(container_fs_writes_total{name!=""}[5m])) > 5000
-    for: 10m
-    labels:
-      severity: warning
-    annotations:
-      summary: "容器 IOPS 过高"
-      description: "容器【{{ $labels.name }}】IOPS 超过 5000 (当前 {{ $value }})"
+      - alert: ContainerHighMemoryNoLimit
+        expr: sum by (instance, name) (container_memory_working_set_bytes{name!=""}) / 1024 / 1024 / 1024 > 8
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "容器 {{ $labels.name }} 内存占用超过 8GB"
+          description: "无内存限制容器【{{ $labels.name }}】工作集内存达 {{ $value | printf \"%.2f\" }} GB"
 
-# ---- 网络流量 ----
-# 告警名：ContainerHighNetworkReceive
-# 监控什么：单个容器的入向网络流量
-# 指标含义：container_network_receive_bytes_total 是累计收到的字节数，
-# rate([5m]) 算每秒收多少字节，*8 转成 bit，再除以 1000000 就是 Mbps
-# 触发条件：入向 > 100 Mbps，且持续 10 分钟
-# 级别：severity: warning
-# 触发后先查：看是哪个服务在拉流量，是正常业务还是有人在刷、下载大文件
-  - alert: ContainerHighNetworkReceive
-    expr: sum by(instance, name) (rate(container_network_receive_bytes_total{name!=""}[5m])) * 8 / 1000000 > 100
-    for: 10m
-    labels:
-      severity: warning
-    annotations:
-      summary: "容器入向流量过高"
-      description: "容器【{{ $labels.name }}】接收流量超过 100Mbps (当前 {{ $value }} Mbps)"
+      - alert: ContainerHighDiskRead
+        expr: sum by (instance, name) (rate(container_fs_reads_bytes_total{name!=""}[5m])) / 1024 / 1024 > 50
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "容器 {{ $labels.name }} 磁盘读吞吐过高"
+          description: "容器【{{ $labels.name }}】磁盘读取速率达 {{ $value | printf \"%.1f\" }} MB/s（> 50 MB/s）"
 
-# 告警名：ContainerHighNetworkTransmit
-# 监控什么：单个容器的出向网络流量
-# 指标含义：container_network_transmit_bytes_total 是累计发出的字节数，
-# rate([5m]) 算每秒发多少字节，*8 转成 bit，再除以 1000000 就是 Mbps
-# 触发条件：出向 > 100 Mbps，且持续 10 分钟
-# 级别：severity: warning
-# 触发后先查：看是哪个服务在往外发，是正常返回数据还是被当跳板、发大量日志
-  - alert: ContainerHighNetworkTransmit
-    expr: sum by(instance, name) (rate(container_network_transmit_bytes_total{name!=""}[5m])) * 8 / 1000000 > 100
-    for: 10m
-    labels:
-      severity: warning
-    annotations:
-      summary: "容器出向流量过高"
-      description: "容器【{{ $labels.name }}】发送流量超过 100Mbps (当前 {{ $value }} Mbps)"
+      - alert: ContainerHighDiskWrite
+        expr: sum by (instance, name) (rate(container_fs_writes_bytes_total{name!=""}[5m])) / 1024 / 1024 > 50
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "容器 {{ $labels.name }} 磁盘写吞吐过高"
+          description: "容器【{{ $labels.name }}】磁盘写入速率达 {{ $value | printf \"%.1f\" }} MB/s（> 50 MB/s）"
 
-# ---- 文件系统可写层 ----
-# 告警名：ContainerHighWritableLayer
-# 监控什么：单个容器可写层占了多少磁盘
-# 指标含义：container_fs_usage_bytes 就是容器可写层现在占用的字节数，
-# 除以 1024 三次就是 GB 数
-# 触发条件：可写层 > 10 GB，且持续 10 分钟
-# 级别：severity: warning
-# 注意：原注释说 cgroup v2 下 cAdvisor 的 inodes 指标不可靠，所以改用 fs_usage_bytes，
-# 意思是不要再用 inode 数量来判断，改用实际占用的字节数
-# 触发后先查：docker exec 进容器看日志、临时文件、缓存有没有失控增长，
-# 再看要不要把数据写到挂载卷里而不是容器可写层
-  - alert: ContainerHighWritableLayer
-    expr: container_fs_usage_bytes{name!=""} / 1024 / 1024 / 1024 > 10
-    for: 10m
-    labels:
-      severity: warning
-    annotations:
-      summary: "容器可写层过大"
-      description: "容器【{{ $labels.name }}】可写层超过 10GB (当前 {{ $value }} GB)"
+      - alert: ContainerHighIOPS
+        expr: sum by (instance, name) (rate(container_fs_reads_total{name!=""}[5m]) + rate(container_fs_writes_total{name!=""}[5m])) > 5000
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "容器 {{ $labels.name }} IOPS 过高"
+          description: "容器【{{ $labels.name }}】当前 IOPS 达 {{ $value | printf \"%.0f\" }}（> 5000）"
 
-# ============================================================
-# Nginx NginxExporter — 监控对象：Nginx 网关
-# 数据来源：nginx_exporter，指标名 nginx_http_requests_total 等
-# 前提：prometheus.yml 里必须有 nginx_exporter 的 job，否则这组 3 条全都不会触发
-# 本组共 3 条，级别都用 severity
-# ============================================================
-- name: NginxExporter
-  rules:
-# 告警名：NginxHighHttp4xxErrorRate
-# 监控什么：Nginx 返回的 4xx 错误占比
-# 指标含义：nginx_http_requests_total{status=~"^4.."} 是 4xx 请求数，
-# 除以全部请求数 *100 就是 4xx 占比；rate([1m]) 是 1 分钟内的速率
-# 触发条件：4xx 占比 > 5%，且持续 1 分钟
-# 级别：severity: critical
-# 触发后先查：4xx 一般是客户端问题，先看是哪个路径、哪个状态码在涨（404 还是 403），
-# 再看是不是后端路径变了、权限变了
-  - alert: NginxHighHttp4xxErrorRate
-    expr: sum(rate(nginx_http_requests_total{status=~"^4.."}[1m])) / sum(rate(nginx_http_requests_total[1m])) * 100 > 5
-    for: 1m
-    labels:
-      severity: critical
-    annotations:
-      summary: Nginx high HTTP 4xx error rate (instance {{ $labels.instance }})
-      description: "HTTP 4xx 比例过高 (> 5%). VALUE = {{ $value }}"
+      - alert: ContainerHighNetworkReceive
+        expr: sum by (instance, name) (rate(container_network_receive_bytes_total{name!=""}[5m])) * 8 / 1000000 > 100
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "容器 {{ $labels.name }} 入向网络流量过高"
+          description: "容器【{{ $labels.name }}】接收流量达 {{ $value | printf \"%.1f\" }} Mbps（> 100 Mbps）"
 
-# 告警名：NginxHighHttp5xxErrorRate
-# 监控什么：Nginx 返回的 5xx 错误占比
-# 指标含义：nginx_http_requests_total{status=~"^5.."} 是 5xx 请求数，
-# 除以全部请求数 *100 就是 5xx 占比；rate([1m]) 是 1 分钟内的速率
-# 触发条件：5xx 占比 > 5%，且持续 1 分钟
-# 级别：severity: critical，5xx 是服务端报错，用户已经受影响了
-# 触发后先查：先看 Nginx 错误日志，再看后端服务是不是挂了、超时了
-  - alert: NginxHighHttp5xxErrorRate
-    expr: sum(rate(nginx_http_requests_total{status=~"^5.."}[1m])) / sum(rate(nginx_http_requests_total[1m])) * 100 > 5
-    for: 1m
-    labels:
-      severity: critical
-    annotations:
-      summary: Nginx high HTTP 5xx error rate (instance {{ $labels.instance }})
-      description: "HTTP 5xx 比例过高 (> 5%). VALUE = {{ $value }}"
+      - alert: ContainerHighNetworkTransmit
+        expr: sum by (instance, name) (rate(container_network_transmit_bytes_total{name!=""}[5m])) * 8 / 1000000 > 100
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "容器 {{ $labels.name }} 出向网络流量过高"
+          description: "容器【{{ $labels.name }}】发送流量达 {{ $value | printf \"%.1f\" }} Mbps（> 100 Mbps）"
 
-# 告警名：NginxLatencyHigh
-# 监控什么：Nginx 请求的 p99 延迟
-# 指标含义：nginx_http_request_duration_seconds_bucket 是延迟直方图，
-# histogram_quantile(0.99,...) 算出来的就是 99% 的请求都在这个时间以内完成，
-# 也就是最慢的那 1% 要花多久
-# 触发条件：p99 延迟 > 3 秒，且持续 2 分钟
-# 级别：severity: warning
-# 注意：这里按 host / node / le 分组，le 是直方图的桶边界，写在 by 里是为了让分位数算得准，
-# 但不同 Nginx 版本的标签名可能不一样，要先确认你的 exporter 有没有 host / node 这两个标签
-# 触发后先查：看是哪个后端慢、数据库慢查询、还是 Nginx 本身在排队
-  - alert: NginxLatencyHigh
-    expr: histogram_quantile(0.99, sum(rate(nginx_http_request_duration_seconds_bucket[2m])) by (host, node, le)) > 3
-    for: 2m
-    labels:
-      severity: warning
-    annotations:
-      summary: Nginx latency high (instance {{ $labels.instance }})
-      description: "Nginx p99 延迟高于 3 秒. VALUE = {{ $value }}"
-- name: blackbox
-  rules:
-  # 告警名：ApiHttpStatusError
-  # 监控什么：接口返回的 HTTP 状态码
-  # 指标含义：probe_http_status_code 就是黑盒调接口拿到的真实返回码
-  # 触发条件：返回码 >= 300，且持续 2 分钟；200 正常不报警
-  # 级别：severity: warning
-  # 触发后先查：先看卡片上的 api_name 是哪个接口，再看这个接口的服务日志，
-  #   区分是接口挂了（5xx）、没权限（401/403）、还是路径变了（404）
-  - alert: ApiHttpStatusError
-    expr: probe_http_status_code{job="blackbox-http"} >= 300
-    for: 2m
-    labels:
-      severity: warning
-    annotations:
-      summary: "接口 {{ $labels.api_name }} 返回异常状态码 {{ $value }}"
-      description: "接口 {{ $labels.api_name }}（{{ $labels.instance }}）返回 HTTP 状态码 {{ $value }}，期望 200，已持续 2 分钟"
-      status_code: "{{ $value }}"
+      - alert: ContainerHighWritableLayer
+        expr: container_fs_usage_bytes{name!=""} / 1024 / 1024 / 1024 > 10
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "容器 {{ $labels.name }} 可写层占用超过 10GB"
+          description: "容器【{{ $labels.name }}】可写层已占用 {{ $value | printf \"%.2f\" }} GB，请检查容器内未挂载日志或临时文件"
 
-  # 告警名：ProbeFailed
-  # 监控什么：接口探活是不是失败了
-  # 指标含义：probe_success，1 表示 http_2xx 模块判定成功（返回 200），0 表示失败
-  # 触发条件：连续 2 分钟都失败
-  # 级别：severity: critical，接口已经不通了，用户已经受影响了
-  #   再看黑盒日志里 probe_duration_seconds 是不是超时了
-  - alert: ProbeFailed
-    expr: probe_success{job="blackbox-http"} == 0
-    for: 2m
-    labels:
-      severity: critical
-    annotations:
-      summary: "接口探活失败：{{ $labels.api_name }} ({{ $labels.instance }})"
-      description: "接口 {{ $labels.api_name }}（{{ $labels.instance }}）2 分钟不通或返回非 200，未收到有效 HTTP 响应"
-- name: containers-down
-  rules:
-  - alert: ContainerDownPrometheus
-    expr: "(up{job=\"Containers\", instance=\"10.7.1.146\"} == 1)\n  unless on(instance) (container_last_seen{name=\"prometheus\"})"
-    for: 1m
-    labels:
-      severity: critical
-      container: prometheus
-    annotations:
-      summary: 容器 prometheus 已停止
-      description: 容器 prometheus 在 {{ $labels.instance }} 上已停止，cAdvisor 已无该容器数据，请 docker ps -a 确认并用 docker logs 查退出原因
-  - alert: ContainerDownAlertmanager
-    expr: "(up{job=\"Containers\", instance=\"10.7.1.146\"} == 1)\n  unless on(instance) (container_last_seen{name=\"alertmanager\"})"
-    for: 1m
-    labels:
-      severity: critical
-      container: alertmanager
-    annotations:
-      summary: 容器 alertmanager 已停止
-      description: 容器 alertmanager 在 {{ $labels.instance }} 上已停止，cAdvisor 已无该容器数据，请 docker ps -a 确认并用 docker logs 查退出原因
-  - alert: ContainerDownGrafana
-    expr: "(up{job=\"Containers\", instance=\"10.7.1.146\"} == 1)\n  unless on(instance) (container_last_seen{name=\"grafana\"})"
-    for: 1m
-    labels:
-      severity: critical
-      container: grafana
-    annotations:
-      summary: 容器 grafana 已停止
-      description: 容器 grafana 在 {{ $labels.instance }} 上已停止，cAdvisor 已无该容器数据，请 docker ps -a 确认并用 docker logs 查退出原因
-  - alert: ContainerDownAlloy
-    expr: "(up{job=\"Containers\", instance=\"10.7.1.146\"} == 1)\n  unless on(instance) (container_last_seen{name=\"alloy\"})"
-    for: 1m
-    labels:
-      severity: critical
-      container: alloy
-    annotations:
-      summary: 容器 alloy 已停止
-      description: 容器 alloy 在 {{ $labels.instance }} 上已停止，cAdvisor 已无该容器数据，请 docker ps -a 确认并用 docker logs 查退出原因
-  - alert: ContainerDownBlackboxExporter
-    expr: "(up{job=\"Containers\", instance=\"10.7.1.146\"} == 1)\n  unless on(instance) (container_last_seen{name=\"blackbox-exporter\"})"
-    for: 1m
-    labels:
-      severity: critical
-      container: blackbox-exporter
-    annotations:
-      summary: 容器 blackbox-exporter 已停止
-      description: 容器 blackbox-exporter 在 {{ $labels.instance }} 上已停止，cAdvisor 已无该容器数据，请 docker ps -a 确认并用 docker logs 查退出原因
-  - alert: ContainerDownFeishuWebhook
-    expr: "(up{job=\"Containers\", instance=\"10.7.1.146\"} == 1)\n  unless on(instance) (container_last_seen{name=\"feishu-webhook\"})"
-    for: 1m
-    labels:
-      severity: critical
-      container: feishu-webhook
-    annotations:
-      summary: 容器 feishu-webhook 已停止
-      description: 容器 feishu-webhook 在 {{ $labels.instance }} 上已停止，cAdvisor 已无该容器数据，请 docker ps -a 确认并用 docker logs 查退出原因
-  - alert: ContainerDownNodeExporter
-    expr: "(up{job=\"Containers\"} == 1)\n  unless on(instance) (container_last_seen{name=\"node-exporter\"})"
-    for: 1m
-    labels:
-      severity: critical
-      container: node-exporter
-    annotations:
-      summary: 容器 node-exporter 已停止
-      description: 容器 node-exporter 在 {{ $labels.instance }} 上已停止，cAdvisor 已无该容器数据，请 docker ps -a 确认并用 docker logs 查退出原因
-  - alert: ContainerDownCadvisor
-    expr: "(up{job=\"Containers\"} == 1)\n  unless on(instance) (container_last_seen{name=\"cadvisor\"})"
-    for: 1m
-    labels:
-      severity: critical
-      container: cadvisor
-    annotations:
-      summary: 容器 cadvisor 已停止
-      description: 容器 cadvisor 在 {{ $labels.instance }} 上已停止，cAdvisor 已无该容器数据，请 docker ps -a 确认并用 docker logs 查退出原因
-  - alert: ContainerDownMinio
-    expr: "(up{job=\"Containers\"} == 1)\n  unless on(instance) (container_last_seen{name=\"minio\"})"
-    for: 1m
-    labels:
-      severity: critical
-      container: minio
-    annotations:
-      summary: 容器 minio 已停止
-      description: 容器 minio 在 {{ $labels.instance }} 上已停止，cAdvisor 已无该容器数据，请 docker ps -a 确认并用 docker logs 查退出原因
-  - alert: ContainerDownLoki
-    expr: "(up{job=\"Containers\"} == 1)\n  unless on(instance) (container_last_seen{name=\"loki\"})"
-    for: 1m
-    labels:
-      severity: critical
-      container: loki
-    annotations:
-      summary: 容器 loki 已停止
-      description: 容器 loki 在 {{ $labels.instance }} 上已停止，cAdvisor 已无该容器数据，请 docker ps -a 确认并用 docker logs 查退出原因
-  - alert: ContainerDownRagServerMineru
-    expr: "(up{job=\"Containers\", instance=\"10.7.1.31\"} == 1)\n  unless on(instance) (container_last_seen{name=\"rag-server-mineru\"})"
-    for: 1m
-    labels:
-      severity: critical
-      container: rag-server-mineru
-    annotations:
-      summary: 容器 rag-server-mineru 已停止
-      description: 容器 rag-server-mineru 在 {{ $labels.instance }} 上已停止，cAdvisor 已无该容器数据，请 docker ps -a 确认并用 docker logs 查退出原因
-  - alert: ContainerDownRagServerMilvus
-    expr: "(up{job=\"Containers\", instance=\"10.7.1.31\"} == 1)\n  unless on(instance) (container_last_seen{name=\"rag-server-milvus\"})"
-    for: 1m
-    labels:
-      severity: critical
-      container: rag-server-milvus
-    annotations:
-      summary: 容器 rag-server-milvus 已停止
-      description: 容器 rag-server-milvus 在 {{ $labels.instance }} 上已停止，cAdvisor 已无该容器数据，请 docker ps -a 确认并用 docker logs 查退出原因
-  - alert: ContainerDownLabGitlab
-    expr: "(up{job=\"Containers\", instance=\"10.7.1.31\"} == 1)\n  unless on(instance) (container_last_seen{name=\"lab-gitlab\"})"
-    for: 1m
-    labels:
-      severity: critical
-      container: lab-gitlab
-    annotations:
-      summary: 容器 lab-gitlab 已停止
-      description: 容器 lab-gitlab 在 {{ $labels.instance }} 上已停止，cAdvisor 已无该容器数据，请 docker ps -a 确认并用 docker logs 查退出原因
-  - alert: ContainerDownEcmpRegistry
-    expr: "(up{job=\"Containers\", instance=\"10.7.1.31\"} == 1)\n  unless on(instance) (container_last_seen{name=\"ecmp-registry\"})"
-    for: 1m
-    labels:
-      severity: critical
-      container: ecmp-registry
-    annotations:
-      summary: 容器 ecmp-registry 已停止
-      description: 容器 ecmp-registry 在 {{ $labels.instance }} 上已停止，cAdvisor 已无该容器数据，请 docker ps -a 确认并用 docker logs 查退出原因
-  - alert: ContainerDownEcmpAuth
-    expr: "(up{job=\"Containers\", instance=\"10.7.1.31\"} == 1)\n  unless on(instance) (container_last_seen{name=\"ecmp-auth\"})"
-    for: 1m
-    labels:
-      severity: critical
-      container: ecmp-auth
-    annotations:
-      summary: 容器 ecmp-auth 已停止
-      description: 容器 ecmp-auth 在 {{ $labels.instance }} 上已停止，cAdvisor 已无该容器数据，请 docker ps -a 确认并用 docker logs 查退出原因
-  - alert: ContainerDownEcmpCollector
-    expr: "(up{job=\"Containers\", instance=\"10.7.1.31\"} == 1)\n  unless on(instance) (container_last_seen{name=\"ecmp-collector\"})"
-    for: 1m
-    labels:
-      severity: critical
-      container: ecmp-collector
-    annotations:
-      summary: 容器 ecmp-collector 已停止
-      description: 容器 ecmp-collector 在 {{ $labels.instance }} 上已停止，cAdvisor 已无该容器数据，请 docker ps -a 确认并用 docker logs 查退出原因
-  - alert: ContainerDownEcmpProduct
-    expr: "(up{job=\"Containers\", instance=\"10.7.1.31\"} == 1)\n  unless on(instance) (container_last_seen{name=\"ecmp-product\"})"
-    for: 1m
-    labels:
-      severity: critical
-      container: ecmp-product
-    annotations:
-      summary: 容器 ecmp-product 已停止
-      description: 容器 ecmp-product 在 {{ $labels.instance }} 上已停止，cAdvisor 已无该容器数据，请 docker ps -a 确认并用 docker logs 查退出原因
-  - alert: ContainerDownEcmpGateway
-    expr: "(up{job=\"Containers\", instance=\"10.7.1.31\"} == 1)\n  unless on(instance) (container_last_seen{name=\"ecmp-gateway\"})"
-    for: 1m
-    labels:
-      severity: critical
-      container: ecmp-gateway
-    annotations:
-      summary: 容器 ecmp-gateway 已停止
-      description: 容器 ecmp-gateway 在 {{ $labels.instance }} 上已停止，cAdvisor 已无该容器数据，请 docker ps -a 确认并用 docker logs 查退出原因
-  - alert: ContainerDownAutosphereBackend
-    expr: "(up{job=\"Containers\", instance=\"10.7.1.31\"} == 1)\n  unless on(instance) (container_last_seen{name=\"autosphere_backend\"})"
-    for: 1m
-    labels:
-      severity: critical
-      container: autosphere_backend
-    annotations:
-      summary: 容器 autosphere_backend 已停止
-      description: 容器 autosphere_backend 在 {{ $labels.instance }} 上已停止，cAdvisor 已无该容器数据，请 docker ps -a 确认并用 docker logs 查退出原因
-  - alert: ContainerDownEcmpOta
-    expr: "(up{job=\"Containers\", instance=\"10.7.1.31\"} == 1)\n  unless on(instance) (container_last_seen{name=\"ecmp-ota\"})"
-    for: 1m
-    labels:
-      severity: critical
-      container: ecmp-ota
-    annotations:
-      summary: 容器 ecmp-ota 已停止
-      description: 容器 ecmp-ota 在 {{ $labels.instance }} 上已停止，cAdvisor 已无该容器数据，请 docker ps -a 确认并用 docker logs 查退出原因
-  - alert: ContainerDownLabDocument
-    expr: "(up{job=\"Containers\", instance=\"10.7.1.31\"} == 1)\n  unless on(instance) (container_last_seen{name=\"lab-document\"})"
-    for: 1m
-    labels:
-      severity: critical
-      container: lab-document
-    annotations:
-      summary: 容器 lab-document 已停止
-      description: 容器 lab-document 在 {{ $labels.instance }} 上已停止，cAdvisor 已无该容器数据，请 docker ps -a 确认并用 docker logs 查退出原因
-  - alert: ContainerDownAcohubSystem
-    expr: "(up{job=\"Containers\", instance=\"10.7.1.31\"} == 1)\n  unless on(instance) (container_last_seen{name=\"acohub-system\"})"
-    for: 1m
-    labels:
-      severity: critical
-      container: acohub-system
-    annotations:
-      summary: 容器 acohub-system 已停止
-      description: 容器 acohub-system 在 {{ $labels.instance }} 上已停止，cAdvisor 已无该容器数据，请 docker ps -a 确认并用 docker logs 查退出原因
-  - alert: ContainerDownMcpGateway
-    expr: "(up{job=\"Containers\", instance=\"10.7.1.31\"} == 1)\n  unless on(instance) (container_last_seen{name=\"mcp-gateway\"})"
-    for: 1m
-    labels:
-      severity: critical
-      container: mcp-gateway
-    annotations:
-      summary: 容器 mcp-gateway 已停止
-      description: 容器 mcp-gateway 在 {{ $labels.instance }} 上已停止，cAdvisor 已无该容器数据，请 docker ps -a 确认并用 docker logs 查退出原因
-  - alert: ContainerDownHermesSuite
-    expr: "(up{job=\"Containers\", instance=\"10.7.1.31\"} == 1)\n  unless on(instance) (container_last_seen{name=\"hermes-suite\"})"
-    for: 1m
-    labels:
-      severity: critical
-      container: hermes-suite
-    annotations:
-      summary: 容器 hermes-suite 已停止
-      description: 容器 hermes-suite 在 {{ $labels.instance }} 上已停止，cAdvisor 已无该容器数据，请 docker ps -a 确认并用 docker logs 查退出原因
-  - alert: ContainerDownHermesHindsight
-    expr: "(up{job=\"Containers\", instance=\"10.7.1.31\"} == 1)\n  unless on(instance) (container_last_seen{name=\"hermes-hindsight\"})"
-    for: 1m
-    labels:
-      severity: critical
-      container: hermes-hindsight
-    annotations:
-      summary: 容器 hermes-hindsight 已停止
-      description: 容器 hermes-hindsight 在 {{ $labels.instance }} 上已停止，cAdvisor 已无该容器数据，请 docker ps -a 确认并用 docker logs 查退出原因
-  - alert: ContainerDownEcmpEsMaster
-    expr: "(up{job=\"Containers\", instance=\"10.7.1.31\"} == 1)\n  unless on(instance) (container_last_seen{name=\"ecmp-es-master\"})"
-    for: 1m
-    labels:
-      severity: critical
-      container: ecmp-es-master
-    annotations:
-      summary: 容器 ecmp-es-master 已停止
-      description: 容器 ecmp-es-master 在 {{ $labels.instance }} 上已停止，cAdvisor 已无该容器数据，请 docker ps -a 确认并用 docker logs 查退出原因
-  - alert: ContainerDownEcmpNacosMaster
-    expr: "(up{job=\"Containers\", instance=\"10.7.1.31\"} == 1)\n  unless on(instance) (container_last_seen{name=\"ecmp-nacos-master\"})"
-    for: 1m
-    labels:
-      severity: critical
-      container: ecmp-nacos-master
-    annotations:
-      summary: 容器 ecmp-nacos-master 已停止
-      description: 容器 ecmp-nacos-master 在 {{ $labels.instance }} 上已停止，cAdvisor 已无该容器数据，请 docker ps -a 确认并用 docker logs 查退出原因
-  - alert: ContainerDownCodeLinterWorker
-    expr: "(up{job=\"Containers\", instance=\"10.7.1.31\"} == 1)\n  unless on(instance) (container_last_seen{name=\"code-linter-worker\"})"
-    for: 1m
-    labels:
-      severity: critical
-      container: code-linter-worker
-    annotations:
-      summary: 容器 code-linter-worker 已停止
-      description: 容器 code-linter-worker 在 {{ $labels.instance }} 上已停止，cAdvisor 已无该容器数据，请 docker ps -a 确认并用 docker logs 查退出原因
-  - alert: ContainerDownCodeLinter
-    expr: "(up{job=\"Containers\", instance=\"10.7.1.31\"} == 1)\n  unless on(instance) (container_last_seen{name=\"code-linter\"})"
-    for: 1m
-    labels:
-      severity: critical
-      container: code-linter
-    annotations:
-      summary: 容器 code-linter 已停止
-      description: 容器 code-linter 在 {{ $labels.instance }} 上已停止，cAdvisor 已无该容器数据，请 docker ps -a 确认并用 docker logs 查退出原因
-  - alert: ContainerDownEcmpRedisMaster
-    expr: "(up{job=\"Containers\", instance=\"10.7.1.31\"} == 1)\n  unless on(instance) (container_last_seen{name=\"ecmp-redis-master\"})"
-    for: 1m
-    labels:
-      severity: critical
-      container: ecmp-redis-master
-    annotations:
-      summary: 容器 ecmp-redis-master 已停止
-      description: 容器 ecmp-redis-master 在 {{ $labels.instance }} 上已停止，cAdvisor 已无该容器数据，请 docker ps -a 确认并用 docker logs 查退出原因
-  - alert: ContainerDownAutoheal
-    expr: "(up{job=\"Containers\", instance=\"10.7.1.31\"} == 1)\n  unless on(instance) (container_last_seen{name=\"autoheal\"})"
-    for: 1m
-    labels:
-      severity: critical
-      container: autoheal
-    annotations:
-      summary: 容器 autoheal 已停止
-      description: 容器 autoheal 在 {{ $labels.instance }} 上已停止，cAdvisor 已无该容器数据，请 docker ps -a 确认并用 docker logs 查退出原因
-  - alert: ContainerDownMongodb
-    expr: "(up{job=\"Containers\", instance=\"10.7.1.31\"} == 1)\n  unless on(instance) (container_last_seen{name=\"mongodb\"})"
-    for: 1m
-    labels:
-      severity: critical
-      container: mongodb
-    annotations:
-      summary: 容器 mongodb 已停止
-      description: 容器 mongodb 在 {{ $labels.instance }} 上已停止，cAdvisor 已无该容器数据，请 docker ps -a 确认并用 docker logs 查退出原因
-  - alert: ContainerDownFpatsTestrunner
-    expr: "(up{job=\"Containers\", instance=\"10.7.1.31\"} == 1)\n  unless on(instance) (container_last_seen{name=\"fpats_testrunner\"})"
-    for: 1m
-    labels:
-      severity: critical
-      container: fpats_testrunner
-    annotations:
-      summary: 容器 fpats_testrunner 已停止
-      description: 容器 fpats_testrunner 在 {{ $labels.instance }} 上已停止，cAdvisor 已无该容器数据，请 docker ps -a 确认并用 docker logs 查退出原因
-  - alert: ContainerDownContainerUea
-    expr: "(up{job=\"Containers\", instance=\"10.7.1.31\"} == 1)\n  unless on(instance) (container_last_seen{name=\"container-uea\"})"
-    for: 1m
-    labels:
-      severity: critical
-      container: container-uea
-    annotations:
-      summary: 容器 container-uea 已停止
-      description: 容器 container-uea 在 {{ $labels.instance }} 上已停止，cAdvisor 已无该容器数据，请 docker ps -a 确认并用 docker logs 查退出原因
-  - alert: ContainerDownFpats
-    expr: "(up{job=\"Containers\", instance=\"10.7.1.31\"} == 1)\n  unless on(instance) (container_last_seen{name=\"fpats\"})"
-    for: 1m
-    labels:
-      severity: critical
-      container: fpats
-    annotations:
-      summary: 容器 fpats 已停止
-      description: 容器 fpats 在 {{ $labels.instance }} 上已停止，cAdvisor 已无该容器数据，请 docker ps -a 确认并用 docker logs 查退出原因
-  - alert: ContainerDownVictoriametrics
-    expr: "(up{job=\"Containers\", instance=\"10.7.1.31\"} == 1)\n  unless on(instance) (container_last_seen{name=\"victoriametrics\"})"
-    for: 1m
-    labels:
-      severity: critical
-      container: victoriametrics
-    annotations:
-      summary: 容器 victoriametrics 已停止
-      description: 容器 victoriametrics 在 {{ $labels.instance }} 上已停止，cAdvisor 已无该容器数据，请 docker ps -a 确认并用 docker logs 查退出原因
-  - alert: ContainerDownRabbitmq
-    expr: "(up{job=\"Containers\", instance=\"10.7.1.31\"} == 1)\n  unless on(instance) (container_last_seen{name=\"rabbitmq\"})"
-    for: 1m
-    labels:
-      severity: critical
-      container: rabbitmq
-    annotations:
-      summary: 容器 rabbitmq 已停止
-      description: 容器 rabbitmq 在 {{ $labels.instance }} 上已停止，cAdvisor 已无该容器数据，请 docker ps -a 确认并用 docker logs 查退出原因
-  - alert: ContainerDownLabJenkins
-    expr: "(up{job=\"Containers\", instance=\"10.7.1.31\"} == 1)\n  unless on(instance) (container_last_seen{name=\"lab-jenkins\"})"
-    for: 1m
-    labels:
-      severity: critical
-      container: lab-jenkins
-    annotations:
-      summary: 容器 lab-jenkins 已停止
-      description: 容器 lab-jenkins 在 {{ $labels.instance }} 上已停止，cAdvisor 已无该容器数据，请 docker ps -a 确认并用 docker logs 查退出原因
-  - alert: ContainerDownEcmpMysqlMaster
-    expr: "(up{job=\"Containers\", instance=\"10.7.1.31\"} == 1)\n  unless on(instance) (container_last_seen{name=\"ecmp-mysql-master\"})"
-    for: 1m
-    labels:
-      severity: critical
-      container: ecmp-mysql-master
-    annotations:
-      summary: 容器 ecmp-mysql-master 已停止
-      description: 容器 ecmp-mysql-master 在 {{ $labels.instance }} 上已停止，cAdvisor 已无该容器数据，请 docker ps -a 确认并用 docker logs 查退出原因
-  - alert: ContainerDownVsoaTestServer
-    expr: "(up{job=\"Containers\", instance=\"10.7.1.31\"} == 1)\n  unless on(instance) (container_last_seen{name=\"vsoa-test-server\"})"
-    for: 1m
-    labels:
-      severity: critical
-      container: vsoa-test-server
-    annotations:
-      summary: 容器 vsoa-test-server 已停止
-      description: 容器 vsoa-test-server 在 {{ $labels.instance }} 上已停止，cAdvisor 已无该容器数据，请 docker ps -a 确认并用 docker logs 查退出原因
-  - alert: ContainerDownLicenseServer
-    expr: "(up{job=\"Containers\", instance=\"10.7.1.31\"} == 1)\n  unless on(instance) (container_last_seen{name=\"license-server\"})"
-    for: 1m
-    labels:
-      severity: critical
-      container: license-server
-    annotations:
-      summary: 容器 license-server 已停止
-      description: 容器 license-server 在 {{ $labels.instance }} 上已停止，cAdvisor 已无该容器数据，请 docker ps -a 确认并用 docker logs 查退出原因
+  # ============================================================
+  # 8. Nginx 网关监控（接入 nginx_exporter 后自动生效）
+  # ============================================================
+  - name: NginxExporter
+    rules:
+      - alert: NginxHighHttp4xxErrorRate
+        expr: sum(rate(nginx_http_requests_total{status=~"^4.."}[1m])) / sum(rate(nginx_http_requests_total[1m])) * 100 > 5
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Nginx HTTP 4xx 错误率超过 5%"
+          description: "当前 Nginx HTTP 4xx 比例为 {{ $value | printf \"%.1f\" }}%"
 
+      - alert: NginxHighHttp5xxErrorRate
+        expr: sum(rate(nginx_http_requests_total{status=~"^5.."}[1m])) / sum(rate(nginx_http_requests_total[1m])) * 100 > 5
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Nginx HTTP 5xx 错误率超过 5%"
+          description: "当前 Nginx HTTP 5xx 比例为 {{ $value | printf \"%.1f\" }}%"
+
+      - alert: NginxLatencyHigh
+        expr: histogram_quantile(0.99, sum(rate(nginx_http_request_duration_seconds_bucket[2m])) by (host, node, le)) > 3
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Nginx P99 请求延迟高于 3 秒"
+          description: "当前 Nginx P99 延迟为 {{ $value | printf \"%.2f\" }} 秒"
+
+  # ============================================================
+  # 9. Elasticsearch 集群监控（接入 elasticsearch_exporter 后自动生效）
+  # ============================================================
+  - name: elasticsearch
+    rules:
+      - alert: ElasticsearchDown
+        expr: elasticsearch_cluster_health_up == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Elasticsearch 集群健康状态不可达 ({{ $labels.instance }})"
+          description: "elasticsearch_exporter 连续 1 分钟无法获取实例 {{ $labels.instance }} 的集群健康状态"
+
+      - alert: ElasticsearchClusterRed
+        expr: elasticsearch_cluster_health_status{color="red"} == 1
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Elasticsearch 集群状态变红 ({{ $labels.cluster }})"
+          description: "Elasticsearch 集群 {{ $labels.cluster }}（{{ $labels.instance }}）处于 RED 状态，存在主分片不可用"
+
+      - alert: ElasticsearchUnassignedShards
+        expr: elasticsearch_cluster_health_unassigned_shards > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Elasticsearch 存在未分配分片 ({{ $labels.cluster }})"
+          description: "集群 {{ $labels.cluster }} 连续 5 分钟存在 {{ $value | printf \"%.0f\" }} 个未分配分片（Unassigned Shards）"
+
+      - alert: ElasticsearchReadOnlyIndices
+        expr: elasticsearch_indices_settings_stats_read_only_indices > 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Elasticsearch 存在被锁为只读的索引 ({{ $labels.instance }})"
+          description: "当前有 {{ $value | printf \"%.0f\" }} 个索引处于 read_only_allow_delete 只读保护状态（通常因磁盘曾超过 95% 水位线触发），清理空间后需手动解除只读"
+
+      - alert: ElasticsearchJvmHeapHigh
+        expr: elasticsearch_jvm_memory_used_bytes{area="heap"} / elasticsearch_jvm_memory_max_bytes{area="heap"} * 100 > 85
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Elasticsearch 节点 JVM 堆内存使用率超过 85% ({{ $labels.name }})"
+          description: "ES 节点 {{ $labels.name }}（{{ $labels.instance }}）JVM Heap 使用率持续 5 分钟达 {{ $value | printf \"%.1f\" }}%"
+
+      - alert: ElasticsearchThreadPoolRejected
+        expr: increase(elasticsearch_thread_pool_rejected_count[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Elasticsearch 线程池出现拒绝请求 ({{ $labels.type }})"
+          description: "ES 节点 {{ $labels.name }} 的 {{ $labels.type }} 线程池在 5 分钟内拒绝了 {{ $value | printf \"%.0f\" }} 个请求"
+
+      - alert: ElasticsearchCircuitBreakerTripped
+        expr: increase(elasticsearch_breakers_tripped[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Elasticsearch 触发内存断路器熔断 ({{ $labels.name }})"
+          description: "ES 实例 {{ $labels.instance }} 的断路器（{{ $labels.name }}）5 分钟内新增熔断 {{ $value | printf \"%.0f\" }} 次"
+
+  # ============================================================
+  # 10. Blackbox 黑盒接口探活告警
+  # ============================================================
+  - name: blackbox
+    rules:
+      - alert: ApiHttpStatusError
+        expr: probe_http_status_code{job="blackbox-http"} >= 300
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "接口 {{ $labels.api_name }} 返回异常状态码 {{ $value }}"
+          description: "接口 {{ $labels.api_name }}（{{ $labels.instance }}）返回 HTTP 状态码 {{ $value }}，已持续 2 分钟"
+          status_code: "{{ $value }}"
+
+      - alert: ProbeFailed
+        expr: probe_success{job="blackbox-http"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "接口探活失败：{{ $labels.api_name }} ({{ $labels.instance }})"
+          description: "接口 {{ $labels.api_name }}（{{ $labels.instance }}）连续 2 分钟探活失败"
+
+  # ============================================================
+  # 10. 关键容器常驻存活监控（预计算期望列表 + 统一告警规则）
+  # 新增受保护容器只需追加一条 expected_container_info record 即可
+  # ============================================================
+  - name: containers-down
+    rules:
+      # 所有接入 job="Containers" 的主机均需常驻的基础采集容器
+      - record: expected_container_info
+        expr: label_replace(up{job="Containers"} == 1, "container", "node-exporter", "", "")
+      - record: expected_container_info
+        expr: label_replace(up{job="Containers"} == 1, "container", "cadvisor", "", "")
+
+      # 监控主机 (AUTHIP) 核心服务容器清单（部署时由 deployprometheus.sh 自动替换为本机 IP）
+      - record: expected_container_info
+        expr: vector(1)
+        labels: { instance: "AUTHIP", container: "prometheus" }
+      - record: expected_container_info
+        expr: vector(1)
+        labels: { instance: "AUTHIP", container: "alertmanager" }
+      - record: expected_container_info
+        expr: vector(1)
+        labels: { instance: "AUTHIP", container: "grafana" }
+      - record: expected_container_info
+        expr: vector(1)
+        labels: { instance: "AUTHIP", container: "loki" }
+      - record: expected_container_info
+        expr: vector(1)
+        labels: { instance: "AUTHIP", container: "alloy" }
+      - record: expected_container_info
+        expr: vector(1)
+        labels: { instance: "AUTHIP", container: "minio" }
+      - record: expected_container_info
+        expr: vector(1)
+        labels: { instance: "AUTHIP", container: "blackbox-exporter" }
+      - record: expected_container_info
+        expr: vector(1)
+        labels: { instance: "AUTHIP", container: "ssl-exporter" }
+      - record: expected_container_info
+        expr: vector(1)
+        labels: { instance: "AUTHIP", container: "feishu-webhook" }
+      - record: expected_container_info
+        expr: vector(1)
+        labels: { instance: "AUTHIP", container: "prometheus-mcp" }
+
+      # 业务主机关键容器扩展示例（按需取消注释并填写目标主机 IP 与容器名）：
+      # - record: expected_container_info
+      #   expr: vector(1)
+      #   labels: { instance: "10.12.7.250", container: "your-service-name" }
+
+      # 统一存活判定：对应主机 cAdvisor 在线，但期望容器无指标或超过 120s 未更新则触发 critical 告警
+      - alert: ContainerDown
+        expr: |
+          (
+            expected_container_info
+            and on (instance) (up{job="Containers"} == 1)
+          )
+          unless on (instance, container) (
+            label_replace(
+              (time() - container_last_seen{name!=""} < 120),
+              "container", "$1", "name", "(.*)"
+            )
+          )
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "关键容器 {{ $labels.container }} 已停止 ({{ $labels.instance }})"
+          description: "容器【{{ $labels.container }}】在主机【{{ $labels.instance }}】上已停止，请执行 docker ps -a 与 docker logs 排查退出原因"

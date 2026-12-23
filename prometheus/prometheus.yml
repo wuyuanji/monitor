@@ -1,133 +1,105 @@
 global:
-  scrape_interval:     30s # Set the scrape interval to every 15 seconds. Default is every 1 minute.
-  evaluation_interval: 30s # Evaluate rules every 15 seconds. The default is every 1 minute.
+  scrape_interval:     30s
+  evaluation_interval: 30s
+
 alerting:
   alertmanagers:
-  - static_configs:
-      - targets: ["10.7.1.146:9093"]
+    - static_configs:
+        - targets: ["alertmanager:9093"]
 
 rule_files:
   - "/etc/prometheus/alert-rules.yml"
-# Here it's Prometheus itself.
+
 scrape_configs:
   - job_name: SSL-exporter-Certificate
     metrics_path: /probe
     params:
       module: ["https"]
     static_configs:
-    - targets:
-      - https://armory.acoinfo.com/
-      - https://acohub.acoinfo.com/
-    relabel_configs:
-    - source_labels: [__address__]
-      target_label: __param_target
-    - source_labels: [__param_target]
-      target_label: instance
-    - target_label: __address__
-      replacement: 10.7.1.146:9219
-  - job_name: 'prometheus'
-    static_configs:
       - targets:
-        - 10.7.1.146:9091
-
-  - job_name: 'minio-job'
-    metrics_path: /minio/v2/metrics/cluster
-    scheme: http
-    static_configs:
-      - targets: 
-        - 10.7.1.146:9000
-  - job_name: Containers
-    scrape_interval: 30s
-    static_configs:
-      - targets:
-        - 10.7.1.146:8080
-        - 10.7.1.31:8080
-    relabel_configs:
-      - source_labels: [__address__]
-        separator:     .
-        regex:         (.*):(\d+)
-        target_label:  instance
-        replacement:   $1  # 也只保留 IP
-        action:        replace        
-  - job_name: Node
-    scrape_interval: 30s
-    static_configs:
-      - targets:
-        - 10.7.1.31:9100
-        - 10.7.1.146:9100
-    relabel_configs:
-      - source_labels: [__address__]
-        separator:     .
-        regex:         (.*):(\d+)
-        target_label:  instance
-        replacement:   $1  # 也只保留 IP
-        action:        replace        
-  
-    metric_relabel_configs:
-      # [20260911] node filesystem: keep real disks only, drop pseudo-fs & in-container mounts
-      # 1) normalize containerized node_exporter root "/rootfs" back to "/"
-      - source_labels: [mountpoint]
-        regex: '/rootfs'
-        target_label: mountpoint
-        replacement: '/'
-      # 2) drop pseudo filesystems (tmpfs/overlay/nfs/...), keep real disks (ext4/xfs/...)
-      - source_labels: [__name__, fstype]
-        regex: 'node_filesystem_[^;]+;(tmpfs|devtmpfs|overlay|nfs|nfs4|autofs|squashfs|ramfs|fuse\..*|nsfs|proc|sysfs|cgroup2?)'
-        action: drop
-      # 3) drop in-container mountpoints (/etc/hosts /host/* /rootfs/*)
-      - source_labels: [__name__, mountpoint]
-        regex: 'node_filesystem_[^;]+;(/etc/.+|/host/.+|/rootfs/.+)'
-        action: drop
-  # ===== Blackbox Exporter - API Health Checks =====
-  - job_name: 'blackbox-http'
-    metrics_path: /probe
-    params:
-      module: [http_2xx]
-    scrape_interval: 15s   # 建议增加：每 15 秒检查一次状态
-    scrape_timeout: 10s    # 建议增加：防止抓取超时
-    static_configs:
-      #1. ECMP 集群列表
-      - targets:
-          - 'http://10.7.1.31/api/ecmp/v1/cluster/cluster/list?pageNum=1&pageSize=10'
-        labels:
-          api_name: 'ecmp_cluster_list'
-          system: 'ecmp'
-          env: '10.7.1.31北京生产环境'
-
-      # 2. ECMP 集群概览统计
-      - targets:
-          - 'http://10.7.1.31/api/ecmp/v1/cluster/overview/totals'
-        labels:
-          api_name: 'ecmp_overview_totals'
-          system: 'ecmp'
-          env: '10.7.1.31北京生产环境'
-
-      # 3. 项目需求状态统计
-      - targets:
-          - 'http://10.7.1.31/api/projects/v1/requirements/stats/status'
-        labels:
-          api_name: 'projects_requirements_stats'
-          system: 'projects'
-          env: '10.7.1.31北京生产环境'
-
-      # 4. Autosphere 测试用例套件列表
-      - targets:
-          - 'http://10.7.1.31/api/autosphere/v1/testcase-suite/list?search=name=%26userId=%26isBuiltin=%26testClassify=%26testTypeName=&pageNum=1&pageSize=10&sortBy=updatedAt&order=desc'
-        labels:
-          api_name: 'autosphere_testcase_suite_list'
-          system: 'autosphere'
-          env: '10.7.1.31北京生产环境'
-      # 5. ECMP测试
-      - targets:
-          - 'http://10.7.1.31:19010/v1/cluster/cluster/list?pageNum=1&pageSize=10'
-        labels:
-          api_name: 'ECMP_test'
-          system: 'ecmp'
-          env: '10.7.1.31北京生产环境'
+          - https://armory.acoinfo.com/
+          - https://acohub.acoinfo.com/
     relabel_configs:
       - source_labels: [__address__]
         target_label: __param_target
       - source_labels: [__param_target]
         target_label: instance
       - target_label: __address__
-        replacement: 10.7.1.146:9115  # 确认 10.7.1.146:9115 可以连通即可
+        replacement: ssl-exporter:9219
+
+  - job_name: 'prometheus'
+    static_configs:
+      - targets:
+          - AUTHIP:9091
+
+  - job_name: 'minio-job'
+    metrics_path: /minio/v2/metrics/cluster
+    scheme: http
+    static_configs:
+      - targets:
+          - AUTHIP:9000
+
+  - job_name: Containers
+    scrape_interval: 30s
+    static_configs:
+      - targets:
+          - AUTHIP:8080
+          # 接入其他被监控节点时在此追加，例如：
+          # - 10.12.7.250:8080
+    relabel_configs:
+      - source_labels: [__address__]
+        regex:         (.*):(\d+)
+        target_label:  instance
+        replacement:   $1
+        action:        replace
+
+  - job_name: Node
+    scrape_interval: 30s
+    static_configs:
+      - targets:
+          - AUTHIP:9100
+          # 接入其他被监控节点时在此追加，例如：
+          # - 10.12.7.250:9100
+    relabel_configs:
+      - source_labels: [__address__]
+        regex:         (.*):(\d+)
+        target_label:  instance
+        replacement:   $1
+        action:        replace
+    metric_relabel_configs:
+      # 1) 将容器化 node_exporter 的 "/rootfs" 归一化回 "/"
+      - source_labels: [mountpoint]
+        regex: '/rootfs'
+        target_label: mountpoint
+        replacement: '/'
+      # 2) 过滤虚拟文件系统，仅保留真实磁盘 (ext4/xfs/...)
+      - source_labels: [__name__, fstype]
+        regex: 'node_filesystem_[^;]+;(tmpfs|devtmpfs|overlay|nfs|nfs4|autofs|squashfs|ramfs|fuse\..*|nsfs|proc|sysfs|cgroup2?)'
+        action: drop
+      # 3) 过滤容器内部挂载点 (/etc/hosts /host/* /rootfs/*)
+      - source_labels: [__name__, mountpoint]
+        regex: 'node_filesystem_[^;]+;(/etc/.+|/host/.+|/rootfs/.+)'
+        action: drop
+
+  # ===== Blackbox Exporter - API 探活模板 =====
+  - job_name: 'blackbox-http'
+    metrics_path: /probe
+    params:
+      module: [http_2xx]
+    scrape_interval: 15s
+    scrape_timeout: 10s
+    static_configs: []
+      # 示例：按需取消注释并替换为当前环境的业务接口
+      # - targets:
+      #     - 'http://10.12.7.250/api/health'
+      #   labels:
+      #     api_name: 'example_health'
+      #     system: 'example'
+      #     env: '生产环境'
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: blackbox-exporter:9115
