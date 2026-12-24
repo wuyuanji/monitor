@@ -76,6 +76,7 @@ find acohub-log -type f \( -name "*.yaml" -o -name "*.yml" -o -name "*.alloy" \)
 mkdir -p /opt/prometheus-data/{data,conf,alertmanager}
 mkdir -p /data/minio/{data1,data2,data3}
 mkdir -p /opt/process-exporter/config
+mkdir -p /var/lib/node_exporter/textfile
 mkdir -p ./acohub-log/config/loki/rules/fake/
 
 chown -R 65534:65534 /opt/prometheus-data/data /opt/prometheus-data/alertmanager
