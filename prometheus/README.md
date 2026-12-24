@@ -11,6 +11,7 @@ prometheus/
 ├── .env.example                 # 环境变量模板（密码、飞书 Webhook、公开访问 URL）
 ├── .gitattributes               # 强制 Linux 脚本与配置文件使用 LF 换行符
 ├── deployprometheus.sh          # 一键部署脚本（自动识别在线/离线部署 + 替换 AUTHIP + 建桶 + 启动）
+├── init-loki-bucket.sh          # 独立幂等脚本：在 MinIO 中初始化 loki 存储桶（供一键脚本或手动分步调用）
 ├── docker-compose.yml           # 编排文件（12 个服务：监控栈 + 日志栈 + 飞书告警 + MCP）
 ├── prometheus.yml               # Prometheus 抓取配置（含主机磁盘挂载点过滤与黑盒模板）
 ├── alert-rules.yml              # Prometheus 告警规则（含主机、容器、MySQL、Redis、ES、MinIO、Nginx、Blackbox）
@@ -30,7 +31,8 @@ prometheus/
 │       │   ├── local-config.yaml
 │       │   └── rules/fake/redis-aof.yml
 │       └── alloy/config.alloy   # Docker 容器日志采集 -> Loki
-└── iptraffic/                   # 主机对端 IP 双向流量统计脚本与看板
+├── iptraffic/                   # 进阶 1：主机对端 IP 双向流量统计脚本与说明
+└── remote-receiver/             # 进阶 2：跨环境零中断热迁移与 remote_write 轻量接收端编排
 ```
 
 ---
@@ -75,10 +77,14 @@ mkdir -p /opt/prometheus-data/{data,conf,alertmanager} /data/minio/{data1,data2,
 chown -R 65534:65534 /opt/prometheus-data/data /opt/prometheus-data/alertmanager
 cp prometheus.yml alert-rules.yml alertmanager.yml blackbox.yml /opt/prometheus-data/conf/
 
-# 3) 先本地构建自定义飞书告警镜像（或启动时加 --build）
+# 3) 先本地构建自定义飞书告警镜像
 docker build -t wyj/feishu-webhook ./feishu-webhook
 
-# 4) 拉取其余公共镜像并启动全部服务
+# 4) 先启动 MinIO 与 feishu-webhook，创建 Loki 所需的 loki 存储桶（防首次启动报 NoSuchBucket）
+docker compose up -d minio feishu-webhook
+bash init-loki-bucket.sh
+
+# 5) 拉取其余公共镜像并启动全部剩余服务
 docker compose up -d
 ```
 
@@ -107,7 +113,9 @@ bash deployprometheus.sh
 
 1. **在被监控节点 (`10.12.7.250`) 部署采集器**：
    - 启动 `node-exporter`（端口 `9100`）与 `cadvisor`（端口 `8080`）。
-   - 如需采集该节点容器日志，在该节点启动 `alloy`，将其 `config.alloy` 中的推送地址指向 `http://<监控机IP>:3100/loki/api/v1/push`。
+   - **容器日志采集与多主机区分**：
+     - **架构一（多节点推送到同一个中心 Loki）**：在被监控节点启动 `alloy`，将其 `config.alloy` 中的 `labels` 设为 `{"group" = "acohub", "instance" = "10.12.7.250"}`，`url` 指向 `http://<监控机IP>:3100/loki/api/v1/push`；之后在 Grafana 中通过 `{instance="10.12.7.250", app="容器名"}` 即可按主机 IP 精确查询。
+     - **架构二（不同主机各自独立运行 Loki，由一个 Grafana 统一查）**：在 Grafana 的 `acohub-log/config/grafana/provisioning/datasources/loki-datasource.yaml`（或 Web 界面 `Connections -> Data sources`）中登记多个 Loki 数据源（如 `Loki-10.12.7.208`、`Loki-10.12.7.250`）；在 Explore 左上角切换数据源，或在看板中新建 `Type = Datasource (Plugin = Loki)` 的下拉变量即可按不同 IP 动态切换不同机器上的 Loki。
 2. **在监控机 `prometheus.yml` 中添加抓取目标**：
    - 在 `job_name: Node` 的 `targets` 下追加 `- 10.12.7.250:9100`
    - 在 `job_name: Containers` 的 `targets` 下追加 `- 10.12.7.250:8080`
@@ -142,6 +150,15 @@ bash deployprometheus.sh
 | Feishu Webhook | `127.0.0.1` | `8081` | 仅限本机与 Docker 内网调用 |
 | Blackbox Exporter | `127.0.0.1` | `9115` | 仅限本机与 Docker 内网调用 |
 | SSL Exporter | `127.0.0.1` | `9219` | 仅限本机与 Docker 内网调用 |
+
+---
+
+## 五、进阶方案
+
+| 进阶模块 | 目录与文档 | 适用场景 |
+|----------|------------|----------|
+| **1. 跨环境零中断热迁移 & `remote_write` 实时汇聚** | [remote-receiver/README.md](remote-receiver/README.md) | 读写分离防大查询拖垮告警机、跨 `x86`/`ARM` 零停机平滑换机、多机房边缘采集+中心汇聚、冷热分层长期归档（含轻量接收端 `docker-compose.yml`，内存仅占 ~230MB） |
+| **2. 主机对端 IP 间双向流量监控** | [iptraffic/IP间流量监控.md](iptraffic/IP%E9%97%B4%E6%B5%81%E9%87%8F%E7%9B%91%E6%8E%A7.md) | 无需额外部署抓包服务，利用内核 `iptables mangle` 纯计数规则 + `node-exporter` textfile 自动发现并统计本机与所有外部对端 IP 的实时速率与累计流量 |
 
 ---
 

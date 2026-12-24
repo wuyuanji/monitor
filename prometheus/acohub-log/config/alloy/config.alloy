@@ -16,7 +16,8 @@ discovery.relabel "logs_integrations_docker" {
 loki.source.docker "default" {
     host       = "unix:///var/run/docker.sock"
     targets    = discovery.docker.linux.targets
-    labels     = {"group" = "acohub"}
+    // instance 标签用于区分不同被监控主机的容器日志（部署在远程节点时将 AUTHIP 改为该节点实际 IP）
+    labels     = {"group" = "acohub", "instance" = "AUTHIP"}
     relabel_rules = discovery.relabel.logs_integrations_docker.rules
     forward_to = [loki.write.local.receiver]
 }

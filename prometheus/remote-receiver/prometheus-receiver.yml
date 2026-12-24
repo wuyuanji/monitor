@@ -1,0 +1,11 @@
+global:
+  scrape_interval: 30s
+  evaluation_interval: 30s
+
+storage:
+  tsdb:
+    # 允许 30 分钟内的乱序与重叠样本合并，确保热快照历史块与 remote_write 缓冲队列在边界处 0 丢点无缝衔接
+    out_of_order_time_window: 30m
+
+# 纯接收端模式：不重复抓取业务节点、不重复触发告警，所有指标由源端 Prometheus 通过 remote_write 实时推送
+scrape_configs: []

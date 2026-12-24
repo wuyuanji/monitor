@@ -690,10 +690,33 @@ groups:
         expr: vector(1)
         labels: { instance: "AUTHIP", container: "prometheus-mcp" }
 
-      # 业务主机关键容器扩展示例（按需取消注释并填写目标主机 IP 与容器名）：
-      # - record: expected_container_info
-      #   expr: vector(1)
-      #   labels: { instance: "10.12.7.250", container: "your-service-name" }
+      # ------------------------------------------------------------
+      # 多台业务主机（例如接入了 10 台被监控机器）的容器守护写法指南：
+      #
+      # 【场景 1】10 台机器中，只有指定的 2 台（如 10.12.1.101 和 10.12.1.102）部署了 lab-armory：
+      #   写法 A（推荐，只需 1 条规则即可同时覆盖这 2 台机器，其余 8 台不会误报）：
+      #   - record: expected_container_info
+      #     expr: up{job="Containers", instance=~"10.12.1.101|10.12.1.102"} == 1
+      #     labels: { container: "lab-armory" }
+      #
+      #   写法 B（逐台静态单列，效果与写法 A 等价，适合每台机器容器完全不同时逐项罗列）：
+      #   - record: expected_container_info
+      #     expr: vector(1)
+      #     labels: { instance: "10.12.1.101", container: "lab-armory" }
+      #   - record: expected_container_info
+      #     expr: vector(1)
+      #     labels: { instance: "10.12.1.102", container: "lab-armory" }
+      #
+      # 【场景 2】10 台机器中，有 8 台都部署了某公共组件，只有 2 台没有（用 instance!~ 反选排除那 2 台）：
+      #   - record: expected_container_info
+      #     expr: up{job="Containers", instance!~"10.12.1.109|10.12.1.110"} == 1
+      #     labels: { container: "common-agent" }
+      #
+      # 【场景 3】10 台机器全部都必须有的容器（不加 instance 过滤，类似上方 node-exporter / cadvisor）：
+      #   - record: expected_container_info
+      #     expr: up{job="Containers"} == 1
+      #     labels: { container: "every-host-service" }
+      # ------------------------------------------------------------
 
       # 统一存活判定：对应主机 cAdvisor 在线，但期望容器指标消失或超过 90s 未刷新则持续触发 critical 告警
       - alert: ContainerDown
