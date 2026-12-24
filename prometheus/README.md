@@ -11,7 +11,7 @@ prometheus/
 ├── .env.example                 # 环境变量模板（密码、飞书 Webhook、公开访问 URL）
 ├── .gitattributes               # 强制 Linux 脚本与配置文件使用 LF 换行符
 ├── deployprometheus.sh          # 一键部署脚本（自动识别在线/离线部署 + 替换 AUTHIP + 建桶 + 启动）
-├── add-monitor-targets.sh       # 交互式接入被监控主机脚本（支持逗号多 IP、免密直连、反查 compose 防漏容器、交互增删）
+├── add-monitor-targets.sh       # 交互式管理被监控节点脚本（增/删/查，同步维护 Node、Containers、MinIO 与告警规则）
 ├── init-loki-bucket.sh          # 独立幂等脚本：在 MinIO 中初始化 loki 存储桶（供一键脚本或手动分步调用）
 ├── docker-compose.yml           # 编排文件（12 个服务：监控栈 + 日志栈 + 飞书告警 + MCP）
 ├── prometheus.yml               # Prometheus 抓取配置（含主机磁盘挂载点过滤与黑盒模板）
@@ -112,18 +112,23 @@ bash deployprometheus.sh
 
 ## 三、接入新的被监控节点（推荐交互式自动扫描 / 也可手动配置）
 
-### 方式 A：使用交互式自动扫描脚本（推荐，防遗漏未启动容器）
+### 方式 A：使用交互式节点管理脚本（推荐，支持增加 / 更新 / 去除 / 查看）
 
 在源端监控服务器上直接运行：
 
 ```bash
 bash add-monitor-targets.sh
+# 也支持快捷参数：
+#   bash add-monitor-targets.sh list     # 查看当前已接入节点
+#   bash add-monitor-targets.sh add      # 增加/更新节点
+#   bash add-monitor-targets.sh remove   # 去除/下线节点
 ```
 
+- **同步维护 Node 与容器监控**：增加或去除节点时，同步更新 `prometheus.yml` 中的 `Node(:9100)`、`Containers(:8080)`、`minio-job(:9000)` 以及 `alert-rules.yml` 中的 `expected_container_info` 常驻守护规则；
 - **支持逗号分隔多台 IP**：例如输入 `10.12.1.170,10.12.5.208`；
 - **智能免密判断**：若目标机已配置 SSH 免密，**不提示输入任何账号密码**，直接静默扫描并打印容器列表；若未免密，自动建立复用连接，每台机器仅需输入 1 次密码；
 - **防遗漏深度扫描**：同时结合 `docker ps -a` 与 `docker inspect` 反查所有容器关联的 `docker-compose.yml` 编排文件，将**编排中定义了但尚未启动/未创建的容器**一并列出；
-- **交互确认与自由增删**：逐台展示所有容器的状态与来源，支持回车全选、`-序号/-容器名` 剔除、`+容器名` 追加、`=列表` 重置或按 `e` 打开编辑器修改，确认后经 `promtool` 校验自动热重载生效。
+- **交互确认与自由增删**：逐台展示所有容器的状态与来源，支持回车全选、`-序号/-容器名` 剔除、`+容器名` 追加、`=列表` 重置或按 `e` 打开编辑器修改；去除节点时支持按序号/IP 批量移除并可选清理 TSDB 历史序列。
 
 ### 方式 B：手动修改配置文件（以 `10.12.7.250` 为例）
 
