@@ -161,3 +161,14 @@ bash "${SCRIPT_DIR}/init-loki-bucket.sh" || true
 "${COMPOSE_CMD[@]}" -f "$YAML_FILE" up -d
 
 echo "部署完成！请执行 '${COMPOSE_CMD[*]} ps' 查看服务运行状态。"
+
+echo ""
+read -r -p "是否现在交互式接入其他被监控主机（自动 SSH 扫描容器与 docker-compose.yml 生成告警规则）？[y/N]: " ADD_NOW
+case "${ADD_NOW:-N}" in
+    [Yy]* )
+        bash "${SCRIPT_DIR}/add-monitor-targets.sh"
+        ;;
+    * )
+        echo "提示：后续随时可运行 'bash add-monitor-targets.sh' 批量扫描并接入新的被监控主机。"
+        ;;
+esac
