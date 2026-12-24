@@ -175,6 +175,7 @@ bash add-monitor-targets.sh
 |----------|------------|----------|
 | **1. 跨环境零中断热迁移 & `remote_write` 实时汇聚** | [remote-receiver/README.md](remote-receiver/README.md) | 读写分离防大查询拖垮告警机、跨 `x86`/`ARM` 零停机平滑换机、多机房边缘采集+中心汇聚、冷热分层长期归档（含轻量接收端 `docker-compose.yml`，内存仅占 ~230MB） |
 | **2. 主机对端 IP 间双向流量监控** | [iptraffic/IP间流量监控.md](iptraffic/IP%E9%97%B4%E6%B5%81%E9%87%8F%E7%9B%91%E6%8E%A7.md) | 无需额外部署抓包服务，利用内核 `iptables mangle` 纯计数规则 + `node-exporter` textfile 自动发现并统计本机与所有外部对端 IP 的实时速率与累计流量 |
+| **3. 多主机 / 跨地域 Loki 日志采集与查询架构** | [acohub-log/README.md](acohub-log/README.md) | 对比“中心化 Loki（省节点存储）”与“分布式多 Loki 数据源（省跨地域带宽）”两种架构，含完整配置与 Grafana 按 IP 切换查询步骤 |
 
 ---
 
