@@ -40,7 +40,7 @@ scrape_configs:
           - AUTHIP:9000
 
   - job_name: Containers
-    scrape_interval: 30s
+    scrape_interval: 15s
     static_configs:
       - targets:
           - AUTHIP:8080

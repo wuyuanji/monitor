@@ -208,6 +208,7 @@ services:
       - --docker_only=true
       - --housekeeping_interval=30s
       - --store_container_labels=false
+      - --whitelisted_container_labels=com.docker.compose.service,com.docker.compose.project
       - --disable_metrics=percpu,sched,tcp,udp,hugetlb,referenced_memory,cpu_topology,resctrl
     environment:
       - TZ=Asia/Shanghai

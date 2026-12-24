@@ -5,7 +5,8 @@ global:
   resolve_timeout: 5m
 
 route:
-  group_by: ['alertname', 'instance', 'severity']
+  # 加入 container 标签分组，确保同一主机上多个容器先后异常或恢复时独立实时告警、互不阻塞
+  group_by: ['alertname', 'instance', 'severity', 'container']
   group_wait: 30s
   group_interval: 5m
   repeat_interval: 4h

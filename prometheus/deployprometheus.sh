@@ -150,9 +150,10 @@ else
 fi
 
 echo "使用命令: ${COMPOSE_CMD[*]}"
-"${COMPOSE_CMD[@]}" -f "$YAML_FILE" up -d
+# 1) 先启动 minio 与 feishu-webhook，完成 loki 存储桶初始化后再拉起 loki 等其余服务，避免首次启动时序竞争重启
+"${COMPOSE_CMD[@]}" -f "$YAML_FILE" up -d minio feishu-webhook
 
-# 自动初始化 MinIO 中的 loki 存储桶（新环境首次部署防 NoSuchBucket 报错）
+# 自动初始化 MinIO 中的 loki 存储桶（纯标准库 AWS SigV4 签名，无需额外安装 mc 客户端，完全兼容离线环境）
 echo "正在检查并初始化 MinIO loki 存储桶..."
 MINIO_USER="$(grep -E '^MINIO_ROOT_USER=' .env | head -n1 | cut -d= -f2- || echo minioadmin)"
 MINIO_PASS="$(grep -E '^MINIO_ROOT_PASSWORD=' .env | head -n1 | cut -d= -f2- || echo minioadmin)"
@@ -206,5 +207,8 @@ except urllib.error.HTTPError as e:
 except Exception as e:
     print(f"提示：MinIO 存储桶检查跳过 ({e})")
 ' -- 2>/dev/null || true
+
+# 2) 存储桶就绪后拉起全部剩余服务
+"${COMPOSE_CMD[@]}" -f "$YAML_FILE" up -d
 
 echo "部署完成！请执行 '${COMPOSE_CMD[*]} ps' 查看服务运行状态。"

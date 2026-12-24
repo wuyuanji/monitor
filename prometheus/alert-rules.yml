@@ -643,16 +643,20 @@ groups:
           description: "接口 {{ $labels.api_name }}（{{ $labels.instance }}）连续 2 分钟探活失败"
 
   # ============================================================
-  # 10. 关键容器常驻存活监控（预计算期望列表 + 统一告警规则）
+  # 11. 关键容器常驻存活监控（静态期望清单 + 统一差集告警规则）
+  # 原理：不依赖 cAdvisor 动态发现，容器即使被永久删除、指标彻底消失也会持续报警直至恢复
   # 新增受保护容器只需追加一条 expected_container_info record 即可
   # ============================================================
   - name: containers-down
+    interval: 15s
     rules:
       # 所有接入 job="Containers" 的主机均需常驻的基础采集容器
       - record: expected_container_info
-        expr: label_replace(up{job="Containers"} == 1, "container", "node-exporter", "", "")
+        expr: up{job="Containers"} == 1
+        labels: { container: "node-exporter" }
       - record: expected_container_info
-        expr: label_replace(up{job="Containers"} == 1, "container", "cadvisor", "", "")
+        expr: up{job="Containers"} == 1
+        labels: { container: "cadvisor" }
 
       # 监控主机 (AUTHIP) 核心服务容器清单（部署时由 deployprometheus.sh 自动替换为本机 IP）
       - record: expected_container_info
@@ -691,22 +695,22 @@ groups:
       #   expr: vector(1)
       #   labels: { instance: "10.12.7.250", container: "your-service-name" }
 
-      # 统一存活判定：对应主机 cAdvisor 在线，但期望容器无指标或超过 120s 未更新则触发 critical 告警
+      # 统一存活判定：对应主机 cAdvisor 在线，但期望容器指标消失或超过 90s 未刷新则持续触发 critical 告警
       - alert: ContainerDown
         expr: |
           (
-            expected_container_info
+            max by (instance, container) (expected_container_info)
             and on (instance) (up{job="Containers"} == 1)
           )
           unless on (instance, container) (
             label_replace(
-              (time() - container_last_seen{name!=""} < 120),
+              (time() - container_last_seen{name!=""} < 90),
               "container", "$1", "name", "(.*)"
             )
           )
-        for: 1m
+        for: 30s
         labels:
           severity: critical
         annotations:
           summary: "关键容器 {{ $labels.container }} 已停止 ({{ $labels.instance }})"
-          description: "容器【{{ $labels.container }}】在主机【{{ $labels.instance }}】上已停止，请执行 docker ps -a 与 docker logs 排查退出原因"
+          description: "容器【{{ $labels.container }}】在主机【{{ $labels.instance }}】上已停止或已被移除，请执行 docker ps -a 与 docker logs 排查退出原因"
