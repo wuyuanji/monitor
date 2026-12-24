@@ -739,8 +739,37 @@ PY
     done
 }
 
-# 支持命令行快捷参数：list / add / remove
+show_help() {
+    cat <<'EOF'
+用法：
+  bash add-monitor-targets.sh [子命令/选项]
+
+子命令：
+  (无参数)         进入交互式菜单（增加/更新、去除、查看被监控节点）
+  add              直接进入“增加 / 更新被监控节点”流程（支持逗号分隔多台 IP、
+                   SSH 免密自动扫描 docker ps -a / inspect / docker-compose.yml，
+                   同步写入 Node(:9100)、Containers(:8080)、minio-job(:9000) 及容器常驻规则）
+  remove | rm | del
+                   直接进入“去除 / 下线被监控节点”流程（支持按序号或 IP 批量移除，
+                   同步清理 Node / Containers / MinIO 抓取目标及对应告警规则，可选清理 TSDB）
+  list             查看当前已接入监控的节点列表及各项监控开关/守护容器数量
+  -h | --help | help
+                   显示本帮助信息
+
+示例：
+  bash add-monitor-targets.sh          # 打开交互式主菜单
+  bash add-monitor-targets.sh add      # 批量扫描并接入新节点
+  bash add-monitor-targets.sh remove   # 下线节点并同步移除 Node/容器监控
+  bash add-monitor-targets.sh list     # 查看当前节点汇总表
+EOF
+}
+
+# 支持命令行快捷参数：list / add / remove / -h
 case "${1:-}" in
+    -h|--help|help)
+        show_help
+        exit 0
+        ;;
     list)
         show_nodes
         exit 0
@@ -752,6 +781,14 @@ case "${1:-}" in
     remove|rm|del)
         do_remove_nodes
         exit 0
+        ;;
+    "")
+        ;;
+    *)
+        echo "未知参数: $1" >&2
+        echo ""
+        show_help
+        exit 2
         ;;
 esac
 
