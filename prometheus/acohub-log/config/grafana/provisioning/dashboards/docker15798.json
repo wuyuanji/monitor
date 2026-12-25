@@ -26,7 +26,7 @@
     "description":  "Docker monitoring with Prometheus and cAdvisor with node and service selection",
     "editable":  true,
     "fiscalYearStartMonth":  0,
-    "graphTooltip":  2,
+    "graphTooltip":  1,
     "id":  null,
     "links":  [
                   {
