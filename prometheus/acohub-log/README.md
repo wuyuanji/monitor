@@ -190,3 +190,62 @@ datasources:
    - **Type**: `Data source`
    - **Instance name filter**: `Loki-.*`（或直接留空，Type 选 `Loki`）
    - 将面板的 Data source 改为 `${loki_ds}`，看板顶部即会出现按 IP 区分的 Loki 下拉框，秒切不同地域/主机的日志。
+
+---
+
+## 四、接入容器内业务日志文件（非标准输出）
+
+Alloy 默认仅采集容器的标准输出（`stdout` / `stderr`）。如果应用把日志写进了容器内的文件（如 `*.log`），只需**将该日志目录通过宿主机路径或 Docker Volume 共享挂载到 `alloy` 容器（建议 `:ro` 只读）**，并在 `config.alloy` 中增加文件采集配置即可。
+
+### 1. 在 `alloy` 的 `docker-compose.yml` 中挂载日志目录或共享卷
+
+```yaml
+    volumes:
+      - alloy-volume:/var/lib/alloy/data
+      - ./config.alloy:/etc/alloy/config.alloy:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - /var/lib/docker/containers:/var/lib/docker/containers:ro
+      # 新增：挂载业务容器映射出来的宿主机日志目录（或共享 volume）
+      - /opt/acoinfo/logs:/var/log/biz:ro
+```
+
+### 2. 在 `config.alloy` 中追加 `local.file_match` 与 `loki.source.file`
+
+```hcl
+// 1. 匹配容器挂载出来的业务日志文件（支持通配符 **/*.log）
+local.file_match "biz_logs" {
+    path_targets = [
+        {
+            "__path__" = "/var/log/biz/**/*.log",
+            "group"    = "acohub",
+            "instance" = "AUTHIP",
+            "app"      = "biz-service",
+            "source"   = "file",
+        },
+    ]
+    sync_period = "10s"
+}
+
+// 2. 读取文件并推送至同一个 Loki（支持断点续传）
+loki.source.file "biz_files" {
+    targets    = local.file_match.biz_logs.targets
+    forward_to = [loki.write.local.receiver]
+}
+```
+
+> **提示**：
+> - 如果业务日志包含 Java / Python 等多行异常堆栈，可在 `loki.source.file` 和 `loki.write` 之间串接 `loki.process`（配合 `stage.multiline` 按行首时间戳正则合并），避免一条报错堆栈被拆成多条日志；
+> - 若原业务容器未对外挂载日志目录，需先在业务容器的 Compose 中补上日志目录/Volume 挂载，或将业务日志改为同时输出到 `stdout`。
+
+---
+
+## 五、推送机制、常见现象与历史保留说明
+
+1. **Alloy 主动推送与断点续传**：
+   - 与 Prometheus 的 Pull（拉取）模式不同，Loki 采用 **Push（主动推送）模式**，由各节点上的 Alloy 主动向 Loki 的 `/loki/api/v1/push` 发起 HTTP POST 请求，因此只需保证**被监控节点 -> Loki 3100** 单向网络通畅即可（`12345` 端口仅用于 Alloy 自身状态页）。
+   - Alloy 通过 `alloy-volume` 持久化保存采集偏移量，Loki 短暂重启恢复后会自动续传，不易丢失日志。
+2. **首次接入出现 `429` 限流提示**：
+   - 新接入节点首次启动 Alloy 时会全量回扫现有容器历史日志并发推送，若多台节点同时接入，可能短暂触发 Loki 单租户写入速率上限（`HTTP 429: Ingestion rate limit exceeded`，默认 `8 MB/s`）。
+   - Alloy 会自动退避重试，通常几十秒内追平历史日志后即自动恢复为稳定的实时增量推送；如接入节点较多，可按需调大 `loki` 配置中的 `ingestion_rate_mb`。
+3. **容器重建 / 本地日志被清空后的历史回溯**：
+   - 日志一经推送至 Loki 便与原容器和宿主机磁盘生命周期解耦；只要未超过 Loki 配置的保留期（`retention_period`），即使原容器已删除重建或本地日志文件已清空，在 Grafana 中将时间范围拉回到重建前的时间段，依然可以按原 `instance` 与 `app` 标签完整检索历史日志。
